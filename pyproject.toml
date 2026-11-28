@@ -22,11 +22,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# The hub needs the upstream feed clients and the YARA engine, which live in
-# the Pillar agent package. Installed from the Pillar checkout, not from PyPI:
-#   pip install -e ../Pillar
-# This extra is documentation only; it pins the minimum for the imports used.
-pillar = ["pillar-security>=0.1.0"]
+# The upstream feed clients, the YARA engine and the detection engines the QA
+# gate needs are VENDORED in pillar_hub/_vendor/ (see its README for provenance).
+# The hub therefore has no dependency on the Pillar client package, and must not
+# grow one: the hub is the data server, the Pillar client is the consumer.
 dev = [
     "pytest>=8",
     "ruff>=0.4",

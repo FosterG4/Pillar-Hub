@@ -13,8 +13,8 @@ import json
 from pathlib import Path
 
 import pytest
-from pillar.waf.rules import RulePack, RulePackError
 
+from pillar_hub._vendor.waf.rules import RulePack, RulePackError
 from pillar_hub.rules_convert import (
     TXT_HEADER,
     ConversionError,

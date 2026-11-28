@@ -13,9 +13,8 @@ other, so the upstream clients stay untouched.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal
+from typing import Final, Literal
 
-from pillar.config import Settings as PillarSettings
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -53,12 +52,24 @@ class HubSettings(BaseSettings):
     mb_batches_enabled: bool = False
     mb_batches_kind: Literal["hourly", "daily"] = "hourly"
 
+    # Per-feed cadences. These are the hub's own knobs now that the feed clients
+    # are vendored: the hub is the ONLY puller, so it must respect each upstream
+    # feed's minimum interval itself rather than inheriting a client's defaults.
+    mb_recent_interval_minutes: int = Field(default=15, ge=5)
+    mb_full_interval_hours: int = Field(default=24, ge=1)
+    otx_interval_minutes: int = Field(default=60, ge=10)
+    yaraify_interval_minutes: int = Field(default=60, ge=5)
+    urlhaus_interval_minutes: int = Field(default=15, ge=5)
+
     # --- signing ---
     signing_key: Path | None = None
     public_keys: str = ""
 
     # --- QA gate ---
     qa_benign_corpus_dir: Path | None = None
+    #: Upstream YARA rules proven unsafe by the benign corpus, with the reason
+    #: each is denied. Defaults to the file shipped in ``pillar_hub/data/``.
+    yara_rule_denylist: Path | None = None
     qa_max_skipped_rule_ratio: float = Field(default=0.10, ge=0.0, le=1.0)
     qa_max_item_drop_ratio: float = Field(default=0.25, ge=0.0, le=1.0)
     waf_rules_source: Path | None = None
@@ -77,6 +88,11 @@ class HubSettings(BaseSettings):
         return self.yara_rules_dir or (self.state_dir / "yara-rules")
 
     @property
+    def resolved_feeds_dir(self) -> Path:
+        """Where feed artifacts that are not YARA rules are written (ClamAV DBs)."""
+        return self.state_dir / "feeds"
+
+    @property
     def resolved_build_root(self) -> Path:
         return self.build_root or (self.state_dir / "builds")
 
@@ -84,21 +100,24 @@ class HubSettings(BaseSettings):
     def resolved_waf_rules_source(self) -> Path:
         """The WAF rule pack to build from.
 
-        Defaults to the pack shipped with the **installed** Pillar package, not
-        a path hardcoded into this repo: the hub runs on its own server, where
-        Pillar is installed at a released tag (``pip install -e /opt/pillar-src``)
-        and there is no ``D:\\project\\Pillar`` checkout to point at.
+        Defaults to the copy **vendored in this repository**, so the hub server
+        needs no Pillar checkout. See :data:`HUB_DATA_DIR`.
         """
         if self.waf_rules_source is not None:
             return self.waf_rules_source
-        return pillar_data_root() / "waf" / "rules" / "builtin.json"
+        return HUB_DATA_DIR / "waf-rules.json"
 
     @property
     def resolved_qa_benign_corpus_dir(self) -> Path:
-        """The benign corpus the QA gate scans. Ships with the Pillar package."""
+        """The benign corpus the QA gate scans (vendored in this repository).
+
+        The gate's contract is this repo's own responsibility: if the corpus were
+        read out of Pillar's test tree, a reorganisation there would silently
+        change what the hub refuses to publish.
+        """
         if self.qa_benign_corpus_dir is not None:
             return self.qa_benign_corpus_dir
-        return pillar_data_root() / "tests" / "corpus" / "benign"
+        return HUB_DATA_DIR / "benign-corpus"
 
     def ensure_dirs(self) -> None:
         """Create the directories the hub writes to."""
@@ -110,27 +129,10 @@ class HubSettings(BaseSettings):
             path.mkdir(parents=True, exist_ok=True)
 
 
-def pillar_data_root() -> Path:
-    """Repository root of the installed ``pillar`` package.
-
-    The hub reads data files that live beside the package rather than inside it
-    (``waf/rules/builtin.json``, ``tests/corpus/benign/``). Resolving them
-    relative to the installed package keeps the hub working whether Pillar is
-    installed editable from a checkout or from a wheel in a fixed prefix.
-
-    Raises:
-        RuntimeError: when the package cannot be imported at all, which is a
-            deployment error worth failing loudly on.
-    """
-    try:
-        import pillar as _pillar
-    except ImportError as exc:  # pragma: no cover - deployment error
-        raise RuntimeError(
-            "the pillar package is not installed; the hub needs it for the feed "
-            "clients, the YARA engine and the WAF rules. Install it with "
-            "`pip install -e /path/to/Pillar`."
-        ) from exc
-    return Path(_pillar.__file__).resolve().parent.parent
+#: Data files that ship with the hub package: the WAF rule source and the benign
+#: corpus the QA gate enforces. Both are vendored rather than read from a Pillar
+#: checkout -- the hub server must not have to host a Pillar working copy.
+HUB_DATA_DIR: Final = Path(__file__).resolve().parent / "data"
 
 
 def _secret(value: object) -> str:
@@ -152,23 +154,16 @@ def _secret(value: object) -> str:
     return str(value)
 
 
-def pillar_settings(hub: HubSettings) -> PillarSettings:
-    """Adapt hub settings to the ``pillar`` settings the feed clients expect.
+def feed_credentials(hub: HubSettings) -> dict[str, str]:
+    """The upstream credentials, for the vendored feed clients.
 
-    Only the fields the upstream clients actually read are mapped; nothing
-    client-only (API, watcher, remediation) is invented here.
+    The clients take plain strings (``MalwareBazaarClient(auth_key, cache, http)``)
+    so there is no settings object to adapt and no Pillar settings type to import.
     """
-    return PillarSettings(
-        malwarebazaar_auth_key=_secret(hub.malwarebazaar_auth_key),
-        otx_api_key=_secret(hub.otx_api_key),
-        state_dir=hub.state_dir,
-        yara_rules_dir=hub.resolved_yara_rules_dir,
-        mb_batches_enabled=hub.mb_batches_enabled,
-        mb_batches_kind=hub.mb_batches_kind,
-        yaraify_enabled=hub.yaraify_enabled,
-        urlhaus_enabled=hub.urlhaus_enabled,
-        _env_file=None,  # type: ignore[call-arg]
-    )
+    return {
+        "malwarebazaar_auth_key": _secret(hub.malwarebazaar_auth_key),
+        "otx_api_key": _secret(hub.otx_api_key),
+    }
 
 
 def load_hub_settings(env_file: str | Path | None = None) -> HubSettings:

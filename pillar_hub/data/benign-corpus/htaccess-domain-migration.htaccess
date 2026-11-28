@@ -1,0 +1,12 @@
+# Domain migration: old-shop.example -> newsite.example (2024-06-01)
+# Keep this block for 12 months so external links and bookmarks keep working.
+RewriteEngine On
+
+RewriteRule ^old/(.*)$ https://newsite.example/$1 [R=301,L]
+RewriteRule ^shop/(.*)$ https://newsite.example/products/$1 [R=301,L]
+RewriteRule ^blog/(.*)$ https://newsite.example/journal/$1 [R=301,L]
+RewriteRule ^$ https://newsite.example/ [R=301,L]
+
+# Force HTTPS for anything still pointing at the old vhost.
+RewriteCond %{HTTPS} !=on
+RewriteRule ^(.*)$ https://newsite.example/$1 [R=301,L]

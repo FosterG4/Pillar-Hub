@@ -71,14 +71,14 @@ from pathlib import Path
 from typing import Final
 
 import zstandard
-from pillar.intel.cache import IntelCache
-from pillar.scanner.pipeline import Scanner, Verdict
-from pillar.scanner.yara_engine import YaraEngine
-from pillar.waf.ml.supervised import SupervisedModel
-from pillar.waf.rules import RuleEngine, RulePack
 
 from pillar_common import bundle
 from pillar_common.bundle import BuildResult, Manifest, PartInfo
+from pillar_hub._vendor.intel.cache import IntelCache
+from pillar_hub._vendor.scanner.pipeline import Scanner, Verdict
+from pillar_hub._vendor.scanner.yara_engine import YaraEngine
+from pillar_hub._vendor.waf.rules import RuleEngine, RulePack
+from pillar_hub._vendor.waf.supervised import SupervisedModel
 from pillar_hub.rules_convert import (
     ConversionError,
     equivalence_report,
@@ -153,37 +153,21 @@ class BenignScan:
 
 
 # --------------------------------------------------------------------------
-# locating the read-only Pillar data
+# locating the read-only data the gate scans
 # --------------------------------------------------------------------------
 
 
-def pillar_repo_root() -> Path | None:
-    """Locate the read-only Pillar checkout the hub imports its data from.
-
-    The WAF JSON and the benign corpus live *outside* the ``pillar`` package
-    (``waf/rules/``, ``tests/corpus/`` at the repo root), so the import location
-    of the package is the reliable way to find them without inventing a second
-    copy of the data or a machine-specific path.
-    """
-    try:
-        import pillar
-    except ImportError:  # pragma: no cover - pillar is an install prerequisite
-        return None
-    module_file = getattr(pillar, "__file__", None)
-    if not module_file:
-        return None
-    return Path(module_file).resolve().parent.parent
-
-
 def resolve_benign_corpus(settings: HubSettings) -> Path | None:
-    """The configured benign corpus, else ``Pillar/tests/corpus/benign``."""
-    configured = settings.qa_benign_corpus_dir
-    if configured is not None:
-        return Path(configured)
-    root = pillar_repo_root()
-    if root is None:
-        return None
-    candidate = root / "tests" / "corpus" / "benign"
+    """The benign corpus the false-positive gate scans.
+
+    Resolved from the hub's own settings, whose default is the copy **vendored in
+    this package** (``pillar_hub/data/benign-corpus``). The gate's contract is
+    this repo's responsibility: reading it out of a Pillar checkout would mean a
+    reorganisation in another repository silently changes what the hub agrees to
+    publish, and the hub server is not supposed to host a Pillar deployment at
+    all.
+    """
+    candidate = Path(settings.resolved_qa_benign_corpus_dir)
     return candidate if candidate.is_dir() else None
 
 
@@ -955,6 +939,5 @@ __all__ = [
     "extract_yara_pack",
     "load_snapshot_result",
     "measure_benign_corpus",
-    "pillar_repo_root",
     "resolve_benign_corpus",
 ]

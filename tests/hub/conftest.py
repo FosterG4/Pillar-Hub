@@ -16,8 +16,8 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from pillar.intel.cache import Indicator, IntelCache
 
+from pillar_hub._vendor.intel.cache import Indicator, IntelCache
 from pillar_hub.settings import HubSettings
 
 #: A syntactically valid rule pack used when a test needs a small, known pack

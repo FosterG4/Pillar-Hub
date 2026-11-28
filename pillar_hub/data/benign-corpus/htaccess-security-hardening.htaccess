@@ -1,0 +1,32 @@
+# Security hardening (managed by the server administrator)
+Options -Indexes
+ServerSignature Off
+
+# Deny access to sensitive files.
+<FilesMatch "^(wp-config\.php|\.env|composer\.(json|lock)|readme\.html|license\.txt)$">
+	Require all denied
+</FilesMatch>
+
+# Block bad bots and scanners.
+<IfModule mod_rewrite.c>
+RewriteEngine On
+RewriteCond %{HTTP_USER_AGENT} (semrush|ahrefs|mj12bot|dotbot) [NC]
+RewriteRule .* - [F,L]
+</IfModule>
+
+# HSTS + security headers.
+<IfModule mod_headers.c>
+	Header always set Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	Header always set X-Content-Type-Options "nosniff"
+	Header always set X-Frame-Options "SAMEORIGIN"
+	Header always set Referrer-Policy "strict-origin-when-cross-origin"
+	Header always set Permissions-Policy "geolocation=(), microphone=(), camera=()"
+</IfModule>
+
+# Cache static assets.
+<IfModule mod_expires.c>
+	ExpiresActive On
+	ExpiresByType image/jpeg "access plus 6 months"
+	ExpiresByType text/css "access plus 1 month"
+	ExpiresByType application/javascript "access plus 1 month"
+</IfModule>

@@ -35,6 +35,7 @@ import os
 import re
 import sqlite3
 import tarfile
+import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -42,23 +43,22 @@ from pathlib import Path
 from typing import Final
 
 import zstandard
-from pillar.intel.cache import IntelCache
-from pillar.scanner.yara_engine import YaraEngine
-from pillar.waf.ml.supervised import FORMAT_VERSION as MODEL_FORMAT_VERSION
-from pillar.waf.ml.supervised import (
-    MODEL_KIND,
-    SupervisedModel,
-    build_seed_model,
-)
-from pillar.waf.rules import RulePack, RulePackError, WafRule
 
 from pillar_common import bundle
 from pillar_common.bundle import BuildResult, PartInfo
 from pillar_hub import __version__ as HUB_VERSION
+from pillar_hub._vendor.intel.cache import IntelCache
+from pillar_hub._vendor.scanner.yara_engine import YaraEngine
+from pillar_hub._vendor.waf.rules import RulePack, RulePackError, WafRule
+from pillar_hub._vendor.waf.supervised import FORMAT_VERSION as MODEL_FORMAT_VERSION
+from pillar_hub._vendor.waf.supervised import (
+    MODEL_KIND,
+    SupervisedModel,
+    build_seed_model,
+)
 from pillar_hub.qa import (
     BenignScan,
     measure_benign_corpus,
-    pillar_repo_root,
     resolve_benign_corpus,
 )
 from pillar_hub.rules_convert import (
@@ -99,6 +99,11 @@ PART_FILES: Final[Mapping[str, str]] = {
 #: Suffixes the client's ``YaraEngine`` globs, so the tar must carry both even
 #: though CONTRACT §1.2 calls it "a flat tar of ``.yar`` files".
 YARA_SUFFIXES: Final = frozenset({".yar", ".yara"})
+
+#: Rule files that ship with the package.
+DATA_DIR: Final = Path(__file__).resolve().parent / "data"
+#: Upstream rules proven unsafe by the benign corpus, with the evidence.
+DENYLIST_FILE: Final = DATA_DIR / "yara-rule-denylist.json"
 
 #: Snapshot directory naming, mirrored from ``bundle.snapshot_dir_name``.
 SNAPSHOT_DIR_RE: Final = re.compile(r"^v(\d{6,})-(\d{8}T\d{6}Z)$")
@@ -224,7 +229,56 @@ def ioc_lines(
     return ("\n".join(chunks) + "\n").encode("utf-8"), len(chunks)
 
 
-def yara_members(rules_dir: Path) -> list[tuple[str, bytes]]:
+def load_rule_denylist(path: Path | None = None) -> dict[str, str]:
+    """Read the upstream-rule denylist: ``{file name: reason}``.
+
+    Public YARAify/YARAhub rules are not quality-controlled, and a YARA match is
+    **strong evidence** on its own -- it reaches ``MALICIOUS`` without needing a
+    second signal. A rule that matches ordinary web pages therefore quarantines
+    benign files on every client at once, which is why the benign-corpus gate
+    exists and why this denylist exists beside it.
+
+    The order of remedies matters and is documented in the data file: fix the
+    rule, fix the gate, or deny the rule here with evidence. Weakening the
+    corpus check to make a build go green is not on that list.
+
+    A missing or malformed file is a hard error rather than "deny nothing":
+    silently shipping every upstream rule because a JSON typo broke the filter is
+    exactly the failure this guards against.
+    """
+    target = Path(path) if path is not None else DENYLIST_FILE
+    if not target.is_file():
+        raise BuilderError(f"yara denylist is missing: {target}")
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise BuilderError(f"cannot read yara denylist {target}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise BuilderError(f"yara denylist {target} must be a JSON object")
+    entries = raw.get("denied")
+    if not isinstance(entries, list):
+        raise BuilderError(f"yara denylist {target} is missing a 'denied' list")
+
+    denied: dict[str, str] = {}
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise BuilderError(f"yara denylist entry #{index} must be an object")
+        name = entry.get("file")
+        reason = entry.get("reason")
+        if not isinstance(name, str) or not name:
+            raise BuilderError(f"yara denylist entry #{index} is missing a 'file'")
+        if not isinstance(reason, str) or not reason:
+            raise BuilderError(
+                f"yara denylist entry {name!r} must state a 'reason'; a rule may "
+                "not be silently dropped"
+            )
+        denied[name] = reason
+    return denied
+
+
+def yara_members(
+    rules_dir: Path, *, denied: Mapping[str, str] | None = None
+) -> list[tuple[str, bytes]]:
     """Collect ``.yar``/``.yara`` files as ``(flat name, content)``, sorted.
 
     The archive is flat, exactly like the directory ``YaraEngine`` globs today.
@@ -234,10 +288,15 @@ def yara_members(rules_dir: Path) -> list[tuple[str, bytes]]:
     the hostile archives the client defends against (§11). Duplicate basenames
     are dropped after the first (sorted) one, because a flat archive cannot hold
     two members with one name without one silently winning.
+
+    ``denied`` maps a rule file name to the reason it must not ship; see
+    :func:`load_rule_denylist`. Denied rules are skipped and logged, so a
+    denylist entry that matches nothing is visible in the build output.
     """
     rules_dir = Path(rules_dir)
     if not rules_dir.is_dir():
         return []
+    denylist = dict(denied or {})
     chosen: dict[str, bytes] = {}
     for path in sorted(rules_dir.rglob("*")):
         try:
@@ -250,6 +309,9 @@ def yara_members(rules_dir: Path) -> list[tuple[str, bytes]]:
         name = path.name
         if not name or name in {".", ".."} or "/" in name or "\\" in name:
             continue
+        if name in denylist:
+            log.warning("yara: denied upstream rule %s (%s)", name, denylist[name])
+            continue
         if name in chosen:
             log.warning("yara: duplicate rule name %s, keeping the first", name)
             continue
@@ -260,14 +322,16 @@ def yara_members(rules_dir: Path) -> list[tuple[str, bytes]]:
     return sorted(chosen.items())
 
 
-def build_yara_tar(rules_dir: Path) -> tuple[bytes, int]:
+def build_yara_tar(
+    rules_dir: Path, *, denied: Mapping[str, str] | None = None
+) -> tuple[bytes, int]:
     """Build the flat, deterministic YARA tar and return ``(bytes, files)``.
 
     Every member is a regular file with ``mtime=0``, ``uid``/``gid`` 0 and empty
     owner names: a real timestamp or owner would make the part depend on when
     and as whom the hub ran, which is exactly the non-determinism §8 bans.
     """
-    members = yara_members(rules_dir)
+    members = yara_members(rules_dir, denied=denied)
     buffer = io.BytesIO()
     # PAX carries long names deterministically; USTAR would raise on them.
     with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as archive:
@@ -285,6 +349,56 @@ def build_yara_tar(rules_dir: Path) -> tuple[bytes, int]:
     return buffer.getvalue(), len(members)
 
 
+def _compile_members(tar_payload: bytes) -> YaraEngine:
+    """Compile the exact members that will ship, into a throwaway directory.
+
+    The manifest records ``rule_count``/``skipped_count`` for the pack a client
+    will actually load, so the measurement has to run against the filtered set --
+    compiling the raw rules directory would count denied rules as shipped.
+    """
+    with tempfile.TemporaryDirectory(prefix="pillar-yara-build-") as tmp:
+        root = Path(tmp)
+        with tarfile.open(fileobj=io.BytesIO(tar_payload), mode="r") as archive:
+            for member in archive.getmembers():
+                if not member.isfile():
+                    continue
+                name = Path(member.name).name
+                if not name or "/" in name or "\\" in name or name in {".", ".."}:
+                    continue
+                handle = archive.extractfile(member)
+                if handle is None:
+                    continue
+                (root / name).write_bytes(handle.read())
+        return YaraEngine(root)
+
+
+def _meta_int(meta: Mapping[str, object], key: str) -> int:
+    """Read an integer out of the model's free-form metadata.
+
+    ``SupervisedModel.metadata`` is typed ``dict[str, object]`` because it comes
+    from JSON, so every field needs narrowing. Zero on anything unexpected, which
+    matches how the model's own loader treats a missing or malformed value.
+    """
+    value = meta.get(key)
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    return 0
+
+
+def _meta_float(meta: Mapping[str, object], key: str) -> float:
+    """Read a float out of the model's free-form metadata."""
+    value = meta.get(key)
+    if isinstance(value, bool):
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    return 0.0
+
+
 def _model_payload(model: SupervisedModel, *, trained_at: str | None) -> bytes:
     """Serialize a model exactly like ``SupervisedModel.save()`` does.
 
@@ -299,15 +413,16 @@ def _model_payload(model: SupervisedModel, *, trained_at: str | None) -> bytes:
     (``load()`` accepts it) while an operator-supplied model keeps the training
     timestamp that is part of its input file.
     """
+    meta = model.metadata
     metadata: dict[str, object] = {
         "trained_at": trained_at,
-        "samples": int(model.metadata["samples"]),
-        "positives": int(model.metadata["positives"]),
-        "negatives": int(model.metadata["negatives"]),
-        "epochs": int(model.metadata["epochs"]),
-        "lr": float(model.metadata["lr"]),
-        "l2": float(model.metadata["l2"]),
-        "seed": int(model.metadata["seed"]),
+        "samples": _meta_int(meta, "samples"),
+        "positives": _meta_int(meta, "positives"),
+        "negatives": _meta_int(meta, "negatives"),
+        "epochs": _meta_int(meta, "epochs"),
+        "lr": _meta_float(meta, "lr"),
+        "l2": _meta_float(meta, "l2"),
+        "seed": _meta_int(meta, "seed"),
         "hash_dim": model.hash_dim,
     }
     payload: dict[str, object] = {
@@ -355,11 +470,14 @@ def supervised_model_bytes(path: Path | None) -> tuple[bytes, int]:
 
 
 def default_waf_source() -> Path | None:
-    """``Pillar/waf/rules/builtin.json`` in the imported checkout."""
-    root = pillar_repo_root()
-    if root is None:
-        return None
-    candidate = root / "waf" / "rules" / "builtin.json"
+    """The WAF rule pack vendored in this package.
+
+    A copy of Pillar's ``waf/rules/builtin.json`` lives at
+    ``pillar_hub/data/waf-rules.json`` so the hub needs no Pillar checkout on the
+    server it runs on. ``pillar_hub/data/README.md`` records the provenance and
+    when to refresh it.
+    """
+    candidate = DATA_DIR / "waf-rules.json"
     return candidate if candidate.is_file() else None
 
 
@@ -656,12 +774,25 @@ class Builder:
         parts.append(_Part(key="iocs", payload=_compress(ioc_payload), items=ioc_items))
 
         # 3. YARA rules, flat and deterministic.
+        #
+        # The denylist is applied HERE, in the builder, so the denied rules never
+        # enter the archive. That is the whole point: a broad upstream rule that
+        # matches benign pages would otherwise ship to every client and quarantine
+        # customer files, because a YARA match is strong evidence on its own.
+        #
+        # The engine that measures the pack is then built from the SAME filtered
+        # members (not from the raw rules directory), so the QA count and the
+        # shipped archive can never disagree.
         yara_dir = self._settings.resolved_yara_rules_dir
-        tar_payload, yara_files = build_yara_tar(yara_dir)
-        yara_engine = YaraEngine(yara_dir)
+        denied = load_rule_denylist(self._settings.yara_rule_denylist)
+        tar_payload, yara_files = build_yara_tar(yara_dir, denied=denied)
         parts.append(
             _Part(key="yara-rules", payload=_compress(tar_payload), items=yara_files)
         )
+        # Measure the pack that actually ships: compile the FILTERED members, not
+        # the raw rules directory, so the manifest's rule_count can never claim a
+        # rule that the denylist removed.
+        yara_engine = _compile_members(tar_payload)
 
         # 4. WAF rules: one JSON source, both artifacts generated from it.
         raw_pack, pack = self._waf_pack()

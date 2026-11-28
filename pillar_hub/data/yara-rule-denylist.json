@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "comment": [
+    "Upstream YARA rules that must never be shipped to a client, with the reason.",
+    "",
+    "The QA gate scans Pillar's benign corpus with the candidate rule set before",
+    "anything is signed. Public YARAify/YARAhub rules are not quality-controlled:",
+    "some match ordinary web pages, and because a YARA match is STRONG evidence on",
+    "its own, shipping one would quarantine benign files on every customer site.",
+    "",
+    "Denying a rule is a last resort. The order of preference is:",
+    "  1. if the rule is simply broken, deny it here and report it upstream;",
+    "  2. if our gate is wrong, fix the gate;",
+    "  3. never weaken the corpus check to make a build go green.",
+    "",
+    "Every entry must name the concrete evidence that condemned it, so the",
+    "decision can be re-reviewed when the upstream rule changes."
+  ],
+  "denied": [
+    {
+      "file": "DetectEncryptedVariants.yar",
+      "reason": "Matches the literal word 'encrypted' with `any of them`. Any page discussing encryption is MALICIOUS.",
+      "evidence": "page-embedded-maps.html reached MALICIOUS on the 42-file benign corpus; the rule is $ascii = \"encrypted\" nocase with condition `any of them`.",
+      "denied_at": "2026-11-28"
+    },
+    {
+      "file": "MULTI_Malware_RemcosRAT_ForgeAuto_4785f0c3.yar",
+      "reason": "Condition `2 of them and 1 of ($s0,$s1,$s2,$s3,$s4)` where those strings are ordinary HTML (\"</script>\", \"DOCTYPE html>\", \"<title>Sys</title>\", \"window.close()\").",
+      "evidence": "analytics-gtm-newsletter-page.html and analytics-gtm-noscript-page.html (Google Tag Manager snippets) both reached MALICIOUS on the benign corpus.",
+      "denied_at": "2026-11-28"
+    }
+  ]
+}

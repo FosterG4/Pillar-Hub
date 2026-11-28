@@ -26,11 +26,11 @@ from pathlib import Path
 
 import pytest
 import zstandard
-from pillar.intel.cache import Indicator, IntelCache
-from pillar.waf.ml.supervised import SupervisedModel
 
 from pillar_common import bundle
 from pillar_common.bundle import PART_KEYS, REQUIRED_PARTS, BundleError, Manifest
+from pillar_hub._vendor.intel.cache import Indicator, IntelCache
+from pillar_hub._vendor.waf.supervised import SupervisedModel
 from pillar_hub.builder import (
     HASH_DIGEST_BYTES,
     PART_FILES,
@@ -262,7 +262,7 @@ class TestSupervisedModelBytes:
     def test_operator_model_is_reserialized_canonically(self, tmp_path: Path):
         # Build a real model file through the client's own save().
         source = tmp_path / "operator-model.json"
-        from pillar.waf.ml.supervised import build_seed_model
+        from pillar_hub._vendor.waf.supervised import build_seed_model
 
         build_seed_model().save(source)
         payload, items = supervised_model_bytes(source)
@@ -625,7 +625,7 @@ class TestBuildContent:
     def test_waf_parts_are_generated_from_the_json(self, tmp_path: Path):
         builder, cache = _builder(tmp_path, waf_source=write_rule_pack(tmp_path / "w.json"))
         result = builder.build(version=1)
-        from pillar.waf.rules import RulePack
+        from pillar_hub._vendor.waf.rules import RulePack
 
         pack = RulePack.load(result.snapshot_dir / "waf-rules.json")
         txt = (result.snapshot_dir / "waf-rules.txt").read_text(encoding="utf-8")

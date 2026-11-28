@@ -43,9 +43,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-from pillar.waf.rules import RulePack, RulePackError, WafRule
-
 from pillar_common.bundle import BundleError
+from pillar_hub._vendor.waf.rules import RulePack, RulePackError, WafRule
 
 #: Comment block every generated ``.txt`` starts with. Static: a timestamp here
 #: would make two builds of the same rules differ (spec §8).

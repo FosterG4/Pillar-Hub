@@ -1,0 +1,10 @@
+# /etc/cron.d/pillar-backup -- nightly website backup for the reseller accounts.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+MAILTO=ops@example.com
+
+# Run at 01:30 every day; keep the previous night's copy for restore testing.
+30 1 * * * root /usr/local/bin/site-backup --all-accounts --dest /var/tmp/work/current --keep 7 >> /var/log/site-backup.log 2>&1
+
+# Prune scratch space at 04:00.
+0 4 * * * root find /var/tmp/work -type f -mtime +14 -delete

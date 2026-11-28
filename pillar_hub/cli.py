@@ -76,8 +76,7 @@ def _echo_json(payload: object) -> None:
 
 
 def _run_collect(settings: HubSettings, *, forever: bool) -> None:
-    from pillar.intel.cache import IntelCache
-
+    from pillar_hub._vendor.intel.cache import IntelCache
     from pillar_hub.collector import HubCollector
 
     settings.ensure_dirs()
@@ -122,8 +121,7 @@ def build(
     env_file: str = typer.Option("", "--env-file"),  # noqa: B008
 ) -> None:
     """Build a snapshot directory from the hub cache."""
-    from pillar.intel.cache import IntelCache
-
+    from pillar_hub._vendor.intel.cache import IntelCache
     from pillar_hub.builder import Builder, existing_versions
 
     settings = _settings(env_file)
@@ -304,7 +302,7 @@ def status(
     env_file: str = typer.Option("", "--env-file"),  # noqa: B008
 ) -> None:
     """Show channel pointers, published versions and feed sync state."""
-    from pillar.intel.cache import IntelCache
+    from pillar_hub._vendor.intel.cache import IntelCache
 
     settings = _settings(env_file)
     web_root = settings.web_root

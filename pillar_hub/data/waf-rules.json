@@ -1,0 +1,216 @@
+{
+  "name": "pillar-builtin",
+  "version": "1.0.0",
+  "rules": [
+    {
+      "id": "PILLAR-SQLI-UNION",
+      "severity": "high",
+      "action": "block",
+      "targets": ["GET", "POST", "COOKIE"],
+      "pattern": "union\\s+(all\\s+)?select",
+      "flags": "i",
+      "description": "SQL injection: UNION SELECT statement",
+      "tags": ["sqli", "injection"]
+    },
+    {
+      "id": "PILLAR-SQLI-TIME",
+      "severity": "high",
+      "action": "block",
+      "targets": ["GET", "POST", "COOKIE"],
+      "pattern": "\\b(sleep|benchmark)\\s*\\(|waitfor\\s+delay",
+      "flags": "i",
+      "description": "SQL injection: time-based blind probing (sleep/benchmark/waitfor delay)",
+      "tags": ["sqli", "timing"]
+    },
+    {
+      "id": "PILLAR-SQLI-SCHEMA",
+      "severity": "high",
+      "action": "block",
+      "targets": ["GET", "POST", "COOKIE"],
+      "pattern": "information_schema",
+      "flags": "i",
+      "description": "SQL injection: information_schema enumeration",
+      "tags": ["sqli", "enumeration"]
+    },
+    {
+      "id": "PILLAR-SQLI-LOADFILE",
+      "severity": "high",
+      "action": "block",
+      "targets": ["GET", "POST", "COOKIE"],
+      "pattern": "load_file\\s*\\(",
+      "flags": "i",
+      "description": "SQL injection: load_file() server file read",
+      "tags": ["sqli", "lfi"]
+    },
+    {
+      "id": "PILLAR-SQLI-OUTFILE",
+      "severity": "high",
+      "action": "block",
+      "targets": ["GET", "POST", "COOKIE"],
+      "pattern": "into\\s+(out|dump)file",
+      "flags": "i",
+      "description": "SQL injection: INTO OUTFILE/DUMPFILE server file write",
+      "tags": ["sqli", "rce"]
+    },
+    {
+      "id": "PILLAR-SQLI-TAUTOLOGY",
+      "severity": "high",
+      "action": "block",
+      "targets": ["GET", "POST", "COOKIE"],
+      "pattern": "'\\s*(or|and)\\s*'[^']*'\\s*=\\s*'|\\b(or|and)\\s+1\\s*=\\s*1\\b",
+      "flags": "i",
+      "description": "SQL injection: tautology bypass ('1'='1', or 1=1)",
+      "tags": ["sqli", "auth-bypass"]
+    },
+    {
+      "id": "PILLAR-XSS-SCRIPT",
+      "severity": "high",
+      "action": "block",
+      "targets": ["GET", "POST", "COOKIE"],
+      "pattern": "<script\\b",
+      "flags": "i",
+      "description": "XSS: script tag injection",
+      "tags": ["xss"]
+    },
+    {
+      "id": "PILLAR-XSS-JSURI",
+      "severity": "high",
+      "action": "block",
+      "targets": ["GET", "POST", "COOKIE"],
+      "pattern": "javascript\\s*:",
+      "flags": "i",
+      "description": "XSS: javascript: URI scheme",
+      "tags": ["xss"]
+    },
+    {
+      "id": "PILLAR-XSS-EVENT",
+      "severity": "high",
+      "action": "block",
+      "targets": ["GET", "POST", "COOKIE"],
+      "pattern": "\\bon(error|load|click|mouseover|focus|submit)\\s*=",
+      "flags": "i",
+      "description": "XSS: inline event handler (onerror/onload/...)",
+      "tags": ["xss"]
+    },
+    {
+      "id": "PILLAR-XSS-COOKIE",
+      "severity": "high",
+      "action": "block",
+      "targets": ["GET", "POST", "COOKIE"],
+      "pattern": "document\\.cookie",
+      "flags": "i",
+      "description": "XSS: document.cookie access (cookie theft)",
+      "tags": ["xss", "cookie-theft"]
+    },
+    {
+      "id": "PILLAR-XSS-EVAL",
+      "severity": "high",
+      "action": "block",
+      "targets": ["GET", "POST", "COOKIE"],
+      "pattern": "\\beval\\s*\\(",
+      "flags": "i",
+      "description": "XSS: eval() payload",
+      "tags": ["xss", "rce"]
+    },
+    {
+      "id": "PILLAR-TRAVERSAL-DOTDOT",
+      "severity": "high",
+      "action": "block",
+      "targets": ["GET", "POST", "COOKIE"],
+      "pattern": "\\.\\.[/\\\\]",
+      "flags": "",
+      "description": "Path traversal: ../ or ..\\ sequence",
+      "tags": ["traversal", "lfi"]
+    },
+    {
+      "id": "PILLAR-TRAVERSAL-ENCODED",
+      "severity": "high",
+      "action": "block",
+      "targets": ["GET", "POST", "COOKIE"],
+      "pattern": "%2e%2e(%2f|%5c|/|\\\\)",
+      "flags": "i",
+      "description": "Path traversal: URL-encoded ../ (%2e%2e%2f)",
+      "tags": ["traversal", "lfi", "evasion"]
+    },
+    {
+      "id": "PILLAR-PHP-TAG",
+      "severity": "high",
+      "action": "block",
+      "targets": ["GET", "POST", "COOKIE"],
+      "pattern": "<\\?(php|=)",
+      "flags": "i",
+      "description": "PHP injection: <?php or <?= open tag in request",
+      "tags": ["php-injection", "rce"]
+    },
+    {
+      "id": "PILLAR-PHP-BASE64",
+      "severity": "high",
+      "action": "block",
+      "targets": ["GET", "POST", "COOKIE"],
+      "pattern": "base64_decode\\s*\\(",
+      "flags": "i",
+      "description": "PHP injection: base64_decode() decoder chain",
+      "tags": ["php-injection", "obfuscation"]
+    },
+    {
+      "id": "PILLAR-PHP-SHELL",
+      "severity": "high",
+      "action": "block",
+      "targets": ["GET", "POST", "COOKIE"],
+      "pattern": "\\b(system|passthru|shell_exec|exec)\\s*\\(",
+      "flags": "i",
+      "description": "PHP injection: shell execution function call",
+      "tags": ["php-injection", "rce"]
+    },
+    {
+      "id": "PILLAR-PHP-PREGE",
+      "severity": "high",
+      "action": "block",
+      "targets": ["GET", "POST", "COOKIE"],
+      "pattern": "preg_replace\\s*\\(\\s*['\"][^'\"]*/e['\"]",
+      "flags": "i",
+      "description": "PHP injection: preg_replace with /e code-execution modifier",
+      "tags": ["php-injection", "rce"]
+    },
+    {
+      "id": "PILLAR-ADMIN-WPPROBE",
+      "severity": "medium",
+      "action": "log",
+      "targets": ["UA"],
+      "pattern": "(wp-login|xmlrpc)\\.php",
+      "flags": "i",
+      "description": "Admin abuse: wp-login/xmlrpc probing user agent",
+      "tags": ["admin-abuse", "recon"]
+    },
+    {
+      "id": "PILLAR-ADMIN-USERINSERT",
+      "severity": "high",
+      "action": "block",
+      "targets": ["POST", "GET"],
+      "pattern": "roles?\\s*(\\[\\s*\\])?\\s*=\\s*administrator\\b|^\\s*administrator\\s*$",
+      "flags": "i",
+      "description": "Admin abuse: administrator role assignment parameter",
+      "tags": ["admin-abuse", "privilege-escalation"]
+    },
+    {
+      "id": "PILLAR-REDIRECT-META",
+      "severity": "medium",
+      "action": "block",
+      "targets": ["GET", "POST"],
+      "pattern": "<meta[^>]*http-equiv\\s*=\\s*['\"]?refresh",
+      "flags": "i",
+      "description": "Redirect abuse: injected meta refresh redirect",
+      "tags": ["redirect-abuse"]
+    },
+    {
+      "id": "PILLAR-SPAM-LINKS",
+      "severity": "low",
+      "action": "log",
+      "targets": ["GET", "POST"],
+      "pattern": "<a\\s[^>]*href\\s*=\\s*['\"]?https?:[^>]*(viagra|cialis|casino|pharmacy|porn|escort)[^>]*>|<a\\s[^>]*href\\s*=\\s*['\"]?https?:[^>]*>[^<]{0,80}\\b(viagra|cialis|casino|pharmacy|porn|escort)\\b|\\b(viagra|cialis|casino)\\b[^<]{0,60}<a\\s+href",
+      "flags": "i",
+      "description": "SEO spam: injected spam link (pharma/casino/adult)",
+      "tags": ["seo-spam", "link-injection"]
+    }
+  ]
+}

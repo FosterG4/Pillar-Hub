@@ -254,40 +254,36 @@ else
     run "$PYTHON" -m venv "$VENV"
 fi
 
-say "installing the Pillar feed clients"
-# The hub imports the real upstream clients and the YARA engine from Pillar, so the
-# client package has to be importable in this venv. It is NOT installed on the hub
-# as an agent -- only as a library.
+say "installing the hub"
+# The hub is a DATA server. It does not run the Pillar client and must not have
+# one installed: collection (the abuse.ch / OTX / YARAify clients) and the
+# detection engines the QA gate needs are VENDORED into this package under
+# pillar_hub/_vendor/. See pillar_hub/_vendor/README.md.
 #
-# INSTALL IT EDITABLE (-e) when given a source tree. The hub also READS data files
-# that live beside the package rather than inside it:
+# That is a deliberate architectural boundary, not an accident:
+#   - clients pull DATA from this server and never hold an upstream API key;
+#   - the hub owns collection, so it is the only thing talking to abuse.ch;
+#   - the hub server can therefore be a plain data server with no agent on it.
 #
-#     waf/rules/builtin.json      the WAF rule pack the builder packages
-#     tests/corpus/benign/        the benign corpus the QA gate must scan
-#
-# A normal (wheel) install copies only the `pillar` package directory, so those
-# paths do not exist next to the installed module and the build fails with
-# "no WAF rule source configured and no Pillar builtin.json found". An editable
-# install leaves the package in the checkout, where the data files still are.
-#
-# Pass --pillar-src with a wheel instead (a .whl file) only if you also set
-# PILLAR_HUB_WAF_RULES_SOURCE and PILLAR_HUB_QA_BENIGN_CORPUS_DIR in hub.env.
+# Installing Pillar here used to be required (pip install --editable), and it
+# broke in two ways: a wheel install lost the data files the hub read from the
+# checkout, and an editable install meant the hub tracked a working tree that
+# another team edits. Vendoring removed both failure modes.
 if [ -n "$PILLAR_SRC" ]; then
-    [ -f "$PILLAR_SRC/pyproject.toml" ] || die "no pyproject.toml in --pillar-src $PILLAR_SRC"
-    [ -d "$PILLAR_SRC/waf/rules" ] || warn "$PILLAR_SRC/waf/rules missing; the builder needs a WAF rule source"
-    [ -d "$PILLAR_SRC/tests/corpus/benign" ] || warn "$PILLAR_SRC/tests/corpus/benign missing; the QA gate needs a benign corpus"
-    ok "installing Pillar editable from: $PILLAR_SRC"
-    run "$VENV/bin/pip" install --quiet --editable "$PILLAR_SRC"
-elif [ "$DRY_RUN" -eq 1 ] || "$VENV/bin/python" -c 'import pillar' >/dev/null 2>&1; then
-    ok "pillar package already importable in the venv"
-else
-    die "the 'pillar' package is not importable in $VENV.
-     Pass --pillar-src DIR (the Pillar checkout) so the hub can import the feed
-     clients, the detection engines AND the rule/corpus data files it packages."
+    warn "--pillar-src is ignored: the hub no longer needs a Pillar checkout."
+    warn "Collection and detection code is vendored in pillar_hub/_vendor/."
 fi
-
-say "installing Pillar hub"
 run "$VENV/bin/pip" install --quiet --upgrade "$SRC"
+
+# Prove the boundary after installing: the hub must import with no 'pillar'
+# package present. If this fails, something still reaches for the client package.
+if [ "$DRY_RUN" -eq 0 ]; then
+    if "$VENV/bin/python" -c 'import pillar_hub.cli' >/dev/null 2>&1; then
+        ok "hub imports standalone (no Pillar package required)"
+    else
+        die "the hub does not import on its own; the vendored layer is broken."
+    fi
+fi
 
 if [ -x "$VENV/bin/pillar-hub" ]; then
     ok "pillar-hub CLI installed at $VENV/bin/pillar-hub"

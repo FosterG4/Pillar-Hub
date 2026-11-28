@@ -33,14 +33,14 @@ from collections.abc import Callable
 from typing import Any
 
 import httpx
-from pillar.intel.cache import IntelCache
-from pillar.intel.malwarebazaar import MalwareBazaarClient
-from pillar.intel.mb_batches import MalwareBazaarBatchClient
-from pillar.intel.otx import OtxClient
-from pillar.intel.urlhaus import UrlhausClient
-from pillar.intel.yaraify import YaraifyClient
 
-from pillar_hub.settings import HubSettings, pillar_settings
+from pillar_hub._vendor.intel.cache import IntelCache
+from pillar_hub._vendor.intel.malwarebazaar import MalwareBazaarClient
+from pillar_hub._vendor.intel.mb_batches import MalwareBazaarBatchClient
+from pillar_hub._vendor.intel.otx import OtxClient
+from pillar_hub._vendor.intel.urlhaus import UrlhausClient
+from pillar_hub._vendor.intel.yaraify import YaraifyClient
+from pillar_hub.settings import HubSettings, _secret
 
 log = logging.getLogger(__name__)
 
@@ -182,7 +182,7 @@ class HubCollector:
         self.settings = settings
         self.cache = cache
         self._stop = threading.Event()
-        self._pillar = pillar_settings(settings)
+        self._feed_auth_key = _secret(settings.malwarebazaar_auth_key)
 
         # Mirror IntelScheduler.__init__: one http client for every feed, and a
         # missing key disables only the feeds that need it. The keyless YARAify
@@ -193,8 +193,8 @@ class HubCollector:
         install_url_log_filters()
         self.http = http if http is not None else self._make_http_client()
 
-        auth_key = self._pillar.malwarebazaar_auth_key.get_secret_value()
-        otx_key = self._pillar.otx_api_key.get_secret_value()
+        auth_key = self._feed_auth_key
+        otx_key = _secret(self.settings.otx_api_key)
 
         self.mb: MalwareBazaarClient | None = None
         if auth_key:
@@ -209,21 +209,21 @@ class HubCollector:
             log.warning("OTX API key not set; pulse sync disabled")
 
         self.yaraify: YaraifyClient | None = None
-        if self._pillar.yaraify_enabled:
+        if self.settings.yaraify_enabled:
             self.yaraify = YaraifyClient(
-                cache, self._pillar.resolved_yara_rules_dir, self.http
+                cache, self.settings.resolved_yara_rules_dir, self.http
             )
 
         self.urlhaus: UrlhausClient | None = None
-        if self._pillar.urlhaus_enabled and auth_key:
+        if self.settings.urlhaus_enabled and auth_key:
             self.urlhaus = UrlhausClient(
-                auth_key, cache, self._pillar.resolved_feeds_dir, self.http
+                auth_key, cache, self.settings.resolved_feeds_dir, self.http
             )
 
         # Samples stay hash-only and are discarded by the client; only enable this
         # when the fair-use terms allow it (spec §4.2), so it defaults to off.
         self.mb_batches: MalwareBazaarBatchClient | None = None
-        if self._pillar.mb_batches_enabled:
+        if self.settings.mb_batches_enabled:
             self.mb_batches = MalwareBazaarBatchClient(cache, self.http)
 
     def _make_http_client(self) -> httpx.Client:
@@ -247,33 +247,33 @@ class HubCollector:
         jobs: list[tuple[str, Callable[[], int]]] = []
         if self.mb is not None:
             mb = self.mb
-            recent_interval = self._pillar.mb_recent_interval_minutes * 60
-            full_interval = self._pillar.mb_full_interval_hours * 3600
+            recent_interval = self.settings.mb_recent_interval_minutes * 60
+            full_interval = self.settings.mb_full_interval_hours * 3600
             jobs.append(
                 ("mb_recent", lambda: mb.sync_recent(min_interval=recent_interval))
             )
             jobs.append(("mb_full", lambda: mb.sync_full(min_interval=full_interval)))
         if self.otx is not None:
             otx = self.otx
-            otx_interval = self._pillar.otx_interval_minutes * 60
+            otx_interval = self.settings.otx_interval_minutes * 60
             jobs.append(
                 ("otx", lambda: otx.sync_subscribed_pulses(min_interval=otx_interval))
             )
         if self.yaraify is not None:
             yaraify = self.yaraify
-            yaraify_interval = self._pillar.yaraify_interval_minutes * 60
+            yaraify_interval = self.settings.yaraify_interval_minutes * 60
             jobs.append(
                 ("yaraify_rules", lambda: yaraify.sync_rules(min_interval=yaraify_interval))
             )
         if self.urlhaus is not None:
             urlhaus = self.urlhaus
-            urlhaus_interval = self._pillar.urlhaus_interval_minutes * 60
+            urlhaus_interval = self.settings.urlhaus_interval_minutes * 60
             jobs.append(
                 ("urlhaus_urls", lambda: urlhaus.sync_urls(min_interval=urlhaus_interval))
             )
         if self.mb_batches is not None:
             batches = self.mb_batches
-            if self._pillar.mb_batches_kind == "daily":
+            if self.settings.mb_batches_kind == "daily":
                 jobs.append(("mb_batch_daily", lambda: batches.sync_daily()))
             else:
                 jobs.append(("mb_batch_hourly", lambda: batches.sync_hourly()))

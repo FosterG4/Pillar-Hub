@@ -1,0 +1,62 @@
+/* Site theme: layout, typography and the responsive navigation. */
+
+:root {
+  --color-ink: #1b1b1f;
+  --color-paper: #fbfaf7;
+  --color-accent: #2f6f4e;
+  --space-unit: 1rem;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--color-ink);
+  background: var(--color-paper);
+  line-height: 1.6;
+}
+
+.site-header {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  background: rgba(251, 250, 247, 0.92);
+  backdrop-filter: blur(6px);
+  border-bottom: 1px solid rgba(27, 27, 31, 0.08);
+}
+
+.site-header.is-stuck {
+  box-shadow: 0 1px 8px rgba(0, 0, 0, 0.08);
+}
+
+/* Hidden from sighted users, still announced by screen readers. */
+.visually-hidden,
+.screen-reader-text {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+/* The mobile menu starts hidden and is revealed by the toggle. */
+.nav-menu {
+  display: none;
+}
+
+body.nav-open .nav-menu {
+  display: block;
+}
+
+@media (min-width: 48em) {
+  .nav-menu {
+    display: flex;
+    gap: calc(var(--space-unit) * 2);
+  }
+}

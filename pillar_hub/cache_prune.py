@@ -38,7 +38,7 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, keeps this module importable
-    from pillar.intel.cache import IntelCache
+    from pillar_hub._vendor.intel.cache import IntelCache
 
 #: The only table this module writes to.
 INDICATORS_TABLE = "indicators"

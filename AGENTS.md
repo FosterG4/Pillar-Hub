@@ -29,54 +29,67 @@ Read first:
 cd D:\project\Pillar-hub
 .\.venv\Scripts\python.exe -m pytest -o addopts= tests/hub     # 296 passed
 .\.venv\Scripts\python.exe -m ruff check .                     # clean
-.\.venv\Scripts\python.exe -m mypy pillar_common pillar_hub     # clean, 12 files
+.\.venv\Scripts\python.exe -m mypy pillar_common pillar_hub     # clean, 32 files
 ```
 
 **"Done" means pasted command output**, not a claim. `addopts = "-q"` is set in `pyproject.toml`, so pass
 `-o addopts=` when you need the summary line.
 
-Current state: **296 tests** (7 test files) across **12 source modules**, ruff and mypy clean.
+Current state: **296 tests** (7 test files) across **12 hub modules** plus the **19-module vendored layer**,
+ruff clean, mypy clean over 32 checked files.
 
-## The dependency on Pillar is pinned, not live
+## The dependency on Pillar: there is none, by design
 
-The hub imports the real feed clients, the YARA engine, the WAF rule pack and the benign corpus from the
-`pillar` package. That package is installed from a **pinned copy**, never from a live working tree:
+**The hub is the data server. The Pillar client is the consumer.** Clients pull a signed snapshot and
+**never hold an abuse.ch / OTX / YARAify key**. The hub owns all collection, so it is the only thing that
+talks to the upstream feeds.
+
+That boundary is why the client package must **not** be deployed here. The parts of Pillar the hub needs are
+**vendored** in `pillar_hub/_vendor/` — see [`pillar_hub/_vendor/README.md`](pillar_hub/_vendor/README.md)
+for the file-by-file provenance and the refresh policy. The hub has **no dependency on `pillar`**, and it
+must not grow one.
+
+**The gate that proves it:** the whole suite must pass with the `pillar` package *not installed*:
 
 ```powershell
-pwsh -File deploy/hub/dev-sync-pillar.ps1     # git-archive Pillar@5d6e185 -> .pillar-pinned/
-.\.venv\Scripts\python.exe -m pip install -e .\.pillar-pinned
+.\.venv\Scripts\python.exe -c "import importlib.util; print(importlib.util.find_spec('pillar'))"   # -> None
+.\.venv\Scripts\python.exe -m pytest -o addopts= tests/hub                                          # -> 296 passed
 ```
 
-Two hard-won reasons, both real incidents:
+Three real failures led here, each invisible on Windows:
 
-1. **A live tree breaks the suite.** The hub once tracked `D:\project\Pillar` editable while another agent was
-   editing it; a syntax error in `pillar/config.py` failed every hub import mid-run. A test suite that fails
-   because someone else is typing is not a test suite.
-2. **It must be an EDITABLE install (`-e`).** The hub reads data files that live *beside* the package, not
-   inside it — `waf/rules/builtin.json` and `tests/corpus/benign/`. A normal wheel install copies only the
-   `pillar/` directory, so those paths vanish and the build dies with
-   `no WAF rule source configured and no Pillar builtin.json found`. This happened on the first real server
-   deployment. `install.sh` now uses `--editable` and warns when the data dirs are missing.
+1. **A live working tree breaks the suite.** The hub once installed Pillar editable from
+   `D:\project\Pillar` while another agent was editing it; a syntax error in `pillar/config.py` failed every
+   hub import mid-run. A test suite that fails because someone else is typing is not a test suite.
+2. **A wheel install loses the data files.** The hub read `waf/rules/builtin.json` and
+   `tests/corpus/benign/` from *beside* the installed package. A normal install copies only `pillar/`, so the
+   build died with `no WAF rule source configured and no Pillar builtin.json found`. This happened on the
+   first real server deployment.
+3. **Installing Pillar on the hub is simply wrong.** The hub is a data server; the owner's rule is that the
+   Pillar client is not deployed on it. Vendoring removes the argument entirely.
+
+Rule packs, the benign corpus and the denylist live in `pillar_hub/data/` and are **hub-owned data**. A rule
+change is a deliberate data release, not something that silently follows another repository's `main`.
 
 **Never hardcode `D:\project\Pillar` or any absolute path** in hub code or tests. Resolve data through
-`HubSettings` (`resolved_waf_rules_source`, `resolved_qa_benign_corpus_dir`), which uses `pillar_data_root()`.
-
-**Never write under the Pillar repo.** Read it; do not modify it.
+`HubSettings` (`resolved_waf_rules_source`, `resolved_qa_benign_corpus_dir`) or `HUB_DATA_DIR`.
 
 ## Architecture, in one table
 
 | Module | Job |
 |---|---|
 | `pillar_common/bundle.py` | Manifest schema (closed), canonical JSON, ed25519 sign/verify with pinned key **lists** for rotation, `verify_snapshot_dir`, and the client's accept/reject policy |
-| `pillar_hub/builder.py` | Cache + rules + model → immutable snapshot directory + manifest |
+| `pillar_hub/builder.py` | Cache + rules + model → immutable snapshot directory + manifest; applies the YARA denylist |
 | `pillar_hub/qa.py` | Six-check gate; **nothing is signed or published unless it passes** |
 | `pillar_hub/rules_convert.py` | One WAF JSON source → JSON **and** the C extension line format, with `equivalence_report` proving they agree |
-| `pillar_hub/collector.py` | Runs the real `pillar.intel.*` clients into a hub-local `IntelCache` |
+| `pillar_hub/collector.py` | Runs the **vendored** feed clients into a hub-local `IntelCache` |
 | `pillar_hub/publisher.py` | Verifies the signature itself, installs atomically, moves the channel pointer **last** |
-| `pillar_hub/cache_prune.py` | Hub-local removal API (stopgap until Pillar's `IntelCache` grows one) |
+| `pillar_hub/cache_prune.py` | Hub-local removal API (stopgap until the cache grows a delete API upstream) |
 | `pillar_hub/cli.py` | `collect\|build\|qa\|sign\|verify\|publish\|rollback\|prune\|status\|keygen\|version` |
-| `pillar_hub/settings.py` | `HubSettings` (env prefix `PILLAR_HUB_`), `pillar_settings()`, `pillar_data_root()` |
+| `pillar_hub/settings.py` | `HubSettings` (env prefix `PILLAR_HUB_`), `HUB_DATA_DIR`, `feed_credentials()` |
 | `pillar_hub/logging.py` | Secret-redacting log filter |
+| `pillar_hub/data/` | **Hub-owned data**: WAF rule source, benign corpus, YARA rule denylist |
+| `pillar_hub/_vendor/` | Vendored Pillar collection + detection code. **No `pillar` import may cross into hub code.** |
 
 ### The lifecycle is split across trust domains — do not collapse it
 
@@ -122,21 +135,27 @@ It must never exist on the hub server. Do not add a flag that makes `build` or `
 
 Verified on **AlmaLinux 10.2** (SELinux enforcing, firewalld active, Python 3.12, nginx 1.26).
 
+The hub is **self-contained**: no Pillar checkout, no Pillar package.
+
 ```sh
-git clone https://github.com/FosterG4/Pillar.git     /opt/pillar-src
 git clone https://github.com/FosterG4/Pillar-Hub.git /opt/pillar-hub-src
-sh /opt/pillar-hub-src/deploy/hub/install.sh --pillar-src /opt/pillar-src
+sh /opt/pillar-hub-src/deploy/hub/install.sh
 ```
 
-Two deployment-only bugs already found this way — both invisible on Windows:
+The installer refuses to finish without `PILLAR_HUB_PUBLIC_KEYS` (a hub that cannot publish is not a hub),
+and it verifies after installing that `import pillar_hub.cli` works **with no `pillar` package present** —
+that is the check that keeps the vendoring honest.
+
+Three deployment-only bugs found this way — all invisible on Windows:
 
 - **`limit_except` is only legal inside a `location`, not at `server` level.** nginx refused to start
   (`"limit_except" directive is not allowed here`). It is scoped to `location /` plus the specific locations.
-- **A wheel install of Pillar loses the data dirs** — see "The dependency on Pillar is pinned" above.
+- **A wheel install of Pillar lost the data dirs** the hub read from beside the package.
+- **Installing Pillar on the hub was wrong in the first place** — the hub is the data server. Vendored code
+  removed the dependency; the installer now warns that `--pillar-src` is ignored.
 
-The unit sets `WorkingDirectory=/var/lib/pillar-hub`. Run manual commands **from that directory** or as the
-unit does; the `pillar` package's settings auto-load `.env` from the CWD, and running from `/` as the service
-user fails with `PermissionError: [Errno 13] Permission denied: '.env'`.
+Manual commands should run as the unit does (`cd /var/lib/pillar-hub` first). Run from `/` and the vendored
+settings' `.env` autoload can fail with a permission error against a directory the service user cannot read.
 
 ### The QA gate is the last line before signing — and it works
 
@@ -188,17 +207,20 @@ Recorded, not hidden. Also in [`docs/security-model.md`](docs/security-model.md)
   extension's line format cannot carry and Python-`re`-validates the rest, but it does not execute PHP. Real
   PCRE2 coverage stays in the Pillar repo's `phpt` suite. This is stated in the module docstring and asserted
   by a test — do not quietly upgrade the claim.
-- **Upstream YARA false positives are not filtered.** The corpus gate *detects* them (see above) but the
-  builder has no rule allow/denylist, so a snapshot stays unpublishable until the offending upstream rule is
-  excluded. Options under discussion: a builder-side rule denylist with a reason per entry, raising the bar
-  for YARA strong evidence, or a two-tier corpus gate (hard-fail on our own rules, warn on upstream ones).
-  Changing this touches client verdict semantics, so it needs an owner decision.
+- **Upstream YARA false positives are mitigated, not solved.** The corpus gate *detects* them and
+  `pillar_hub/data/yara-rule-denylist.json` now *excludes* the offending upstream rules, each with the evidence
+  that condemned it. That denylist is maintained by hand: a newly-broad upstream rule will keep a snapshot
+  unpublishable until someone reviews it and either denies it or fixes the gate. Report bad rules upstream.
+  The remaining options if this becomes a treadmill: raise the bar for YARA strong evidence (changes client
+  verdict semantics) or a two-tier corpus gate (hard-fail on hub rules, warn on upstream ones).
+- **The vendored layer must be refreshed deliberately.** Pillar is being reworked, so the vendored copies in
+  `pillar_hub/_vendor/` will drift (see its README). The hub still builds the *same bundle format*, which is
+  the contract that matters; but a security fix in an upstream client must be re-applied here by hand.
 - **No deltas.** Every publish is a full snapshot. Add them only after measuring the real hash-list size.
 - **`cache_prune.py` reaches into `cache._conn`.** Confined to one helper that raises a clear
-  `CachePruneError` if the upstream shape changes. The real fix is a delete API in `pillar/intel/cache.py`
-  (client-side H4 work).
+  `CachePruneError` if the vendored cache changes shape.
 - **The hub has not been run against a full production feed load yet.** Collection and build are verified with
-  live YARAify data; MalwareBazaar/OTX need real keys in `/etc/pillar-hub/hub.env`.
+  live YARAify data (2,020 rule files); MalwareBazaar/OTX need real keys in `/etc/pillar-hub/hub.env`.
 
 ## Working with multiple agents
 

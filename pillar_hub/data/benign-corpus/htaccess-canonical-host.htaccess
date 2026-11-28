@@ -1,0 +1,14 @@
+# Canonical host + HTTPS redirect. Keeps old bookmarks working.
+RewriteEngine On
+
+# Send everything to the preferred host, preserving the path and query.
+RewriteCond %{HTTP_HOST} ^www\.example\.com$ [NC]
+RewriteRule ^(.*)$ https://example.com/$1 [R=301,L]
+
+# Force HTTPS on the canonical host.
+RewriteCond %{HTTPS} off
+RewriteRule ^(.*)$ https://%{HTTP_HOST}/$1 [R=301,L]
+
+# Trailing-slash canonicalisation for directories.
+RewriteCond %{REQUEST_FILENAME} -d
+RewriteRule ^(.+[^/])$ https://example.com/$1/ [R=301,L]

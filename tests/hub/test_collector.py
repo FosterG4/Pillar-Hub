@@ -26,9 +26,9 @@ from typing import Any
 
 import httpx
 import pytest
-from pillar.intel.cache import IntelCache
 from pydantic import SecretStr
 
+from pillar_hub._vendor.intel.cache import IntelCache
 from pillar_hub.collector import (
     HTTP_TIMEOUT_SECONDS,
     STOP_POLL_SECONDS,
@@ -677,7 +677,7 @@ def test_scrubbed_error_has_no_key(
     settings: HubSettings, cache: IntelCache
 ) -> None:
     """The client's own error path is scrubbed before it reaches the collector."""
-    from pillar.intel.fetch import FeedFetchError
+    from pillar_hub._vendor.intel.fetch import FeedFetchError
 
     settings = settings.model_copy(
         update={"malwarebazaar_auth_key": SecretStr(FAKE_MB_KEY)}

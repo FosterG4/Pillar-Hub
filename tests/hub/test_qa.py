@@ -27,10 +27,10 @@ from pathlib import Path
 
 import pytest
 import zstandard
-from pillar.intel.cache import Indicator, IntelCache
 
 from pillar_common import bundle
 from pillar_common.bundle import BuildResult, PartInfo
+from pillar_hub._vendor.intel.cache import Indicator, IntelCache
 from pillar_hub.builder import PART_FILES, Builder
 from pillar_hub.qa import (
     CHECK_CORPUS,

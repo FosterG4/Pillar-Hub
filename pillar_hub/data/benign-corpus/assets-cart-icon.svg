@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" role="img" aria-label="Shopping cart">
+  <title>Shopping cart</title>
+  <path d="M7 18a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm10 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"
+        fill="none" stroke="currentColor" stroke-width="2"/>
+  <path d="M3 3h2l2.4 9.6A2 2 0 0 0 9.35 14H18a2 2 0 0 0 1.94-1.5L21 6H6"
+        fill="none" stroke="currentColor" stroke-width="2"/>
+</svg>

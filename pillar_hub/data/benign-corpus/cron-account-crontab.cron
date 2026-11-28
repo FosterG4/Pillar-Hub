@@ -1,0 +1,17 @@
+# Crontab for the alice account (installed with `crontab -e`).
+MAILTO="alice@example.com"
+SHELL=/bin/bash
+
+# WordPress pseudo-cron: run every five minutes instead of on page load.
+*/5 * * * * /usr/local/bin/php /home/alice/public_html/wp-cron.php >/dev/null 2>&1
+
+# Hourly sitemap regeneration.
+0 * * * * /usr/local/bin/php /home/alice/public_html/wp-cli.phar sitemap generate >/dev/null 2>&1
+
+# Weekly database optimisation.
+30 3 * * 0 /usr/local/bin/wp --path=/home/alice/public_html db optimize
+
+# Daily off-site backup at 02:15.
+15 2 * * * /home/alice/bin/backup.sh >> /home/alice/logs/backup.log 2>&1
+
+@reboot sleep 30 && /home/alice/bin/warm-cache.sh
