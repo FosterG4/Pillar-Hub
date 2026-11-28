@@ -21,13 +21,13 @@ Read first:
 | [`docs/hub.md`](docs/hub.md) | Deploying and operating the hub. |
 | [`docs/security-model.md`](docs/security-model.md) | Threat model, controls, and the legal checklist a human must close. |
 | [`docs/HANDOFF-to-Pillar.md`](docs/HANDOFF-to-Pillar.md) | The client-side work (H4/H5/H6), which belongs in the **Pillar** repo. |
-| `PILLAR-HUB-AGENTS.md` | The original design spec this repo implements. |
+| [`docs/ECOSYSTEM.md`](docs/ECOSYSTEM.md) | **What the hub and the client each are**, who owns what, and the contract between them. Read this before deciding where code belongs. |
 
 ## Gate
 
 ```powershell
 cd D:\project\Pillar-hub
-.\.venv\Scripts\python.exe -m pytest -o addopts= tests/hub     # 296 passed
+.\.venv\Scripts\python.exe -m pytest -o addopts= tests/hub     # 299 passed, 1 skipped
 .\.venv\Scripts\python.exe -m ruff check .                     # clean
 .\.venv\Scripts\python.exe -m mypy pillar_common pillar_hub     # clean, 32 files
 ```
@@ -35,8 +35,8 @@ cd D:\project\Pillar-hub
 **"Done" means pasted command output**, not a claim. `addopts = "-q"` is set in `pyproject.toml`, so pass
 `-o addopts=` when you need the summary line.
 
-Current state: **296 tests** (7 test files) across **12 hub modules** plus the **19-module vendored layer**,
-ruff clean, mypy clean over 32 checked files.
+Current state: **299 tests** (8 test files, 1 skipped on Windows) across **12 hub modules** plus the
+**19-module vendored layer**, ruff clean, mypy clean over 32 checked files.
 
 ## The dependency on Pillar: there is none, by design
 
@@ -53,7 +53,7 @@ must not grow one.
 
 ```powershell
 .\.venv\Scripts\python.exe -c "import importlib.util; print(importlib.util.find_spec('pillar'))"   # -> None
-.\.venv\Scripts\python.exe -m pytest -o addopts= tests/hub                                          # -> 296 passed
+.\.venv\Scripts\python.exe -m pytest -o addopts= tests/hub                                          # -> 299 passed, 1 skipped
 ```
 
 Three real failures led here, each invisible on Windows:
@@ -228,6 +228,18 @@ Recorded, not hidden. Also in [`docs/security-model.md`](docs/security-model.md)
   `pillar_hub/_vendor/` will drift (see its README). The hub still builds the *same bundle format*, which is
   the contract that matters; but a security fix in an upstream client must be re-applied here by hand.
 - **No deltas.** Every publish is a full snapshot. Add them only after measuring the real hash-list size.
+- **The hash allowlist gap is stated inconsistently.** `README.md`'s threat table lists "hash allowlist on the
+  client, safe-hash list in the builder" as though it exists; it does not, on either side. Build it or remove
+  the claim — a security control that is documented but absent is worse than one that is acknowledged missing.
+- **Vendored drift has no automated check.** `tests/hub/test_contract.py` proves `pillar_common/bundle.py` is
+  byte-identical to the client's copy, but nothing checks the vendored modules under `pillar_hub/_vendor/`.
+  Note how the drift was actually measured: comparing **raw bytes** reports four false positives, because the
+  vendored copies rewrite `pillar.*` imports to `pillar_hub._vendor.*`. Normalise the rewrite before diffing.
+  `cache.py` has no rewrite, which is why it "matched" and the others looked drifted. A real drift check
+  belongs in CI with the source commit recorded per file.
+- **`PILLAR-HUB-AGENTS.md` is not in this repo**, though `docs/CONTRACT.md` and others reference it as the
+  design spec. It lives outside the repo; `docs/ECOSYSTEM.md` is the in-repo replacement for the shared
+  context.
 - **`cache_prune.py` reaches into `cache._conn`.** Confined to one helper that raises a clear
   `CachePruneError` if the vendored cache changes shape.
 - **The hub has not been run against a full production feed load yet.** Collection and build are verified with

@@ -9,10 +9,10 @@ snapshot**. Every cPanel server then only downloads that snapshot.
 ```
  upstream feeds                  HUB (one server)                              CLIENTS (every cPanel server)
  ------------------            ------------------------------------           ---------------------------------
- MalwareBazaar  --\             collector   (reuses pillar/intel/*)            pillar-intel.timer (existing, 15 min)
+ MalwareBazaar  --\             collector   (vendored pillar.intel/*)            pillar-intel.timer (existing, 15 min)
  URLhaus        ---+--> pull -> hub DB (IntelCache SQLite)                       |
  AlienVault OTX ---|            builder     (snapshot + manifest)               v
- YARAify        --/             QA gate     (benign corpus, schema, size)      pillar/intel/hub.py  (NEW feed source)
+ YARAify        --/             QA gate     (benign corpus, schema, size)      pillar/intel/hub.py  (the only source)
  own rules/model -------------> signer      (ed25519, key kept OFFLINE)          | GET manifest (ETag)  -> verify sig
                                 publisher   (static files)  --- HTTPS --------->  | GET parts            -> verify hashes
                                  |                                               | stage -> atomic swap -> reload
@@ -41,8 +41,10 @@ keys, so N servers means:
   The README's "pull-only" promise holds.
 - **No per-site ML baselines.** They stay on the client; they hold site-specific
   traffic statistics.
-- **Not a replacement for standalone mode.** `PILLAR_INTEL_SOURCE=standalone`
-  stays the default and keeps working unchanged.
+- **The hub is the only source of intel.** There is no per-server fallback: a
+  Pillar client pulls from a hub and holds no abuse.ch/OTX key. Standalone mode is
+  being removed from the client (see
+  [`docs/PILLAR-REMOVE-STANDALONE.md`](docs/PILLAR-REMOVE-STANDALONE.md)).
 - **Not real-time push.** Polling is enough; intel cadence today is 5–60 min.
 
 ## Install
@@ -50,21 +52,25 @@ keys, so N servers means:
 See [`docs/hub.md`](docs/hub.md) for the full deployment guide and
 [`deploy/hub/README.md`](deploy/hub/README.md) for the server-side runbook.
 
+The hub is **self-contained**: it needs no Pillar checkout and no `pillar`
+package. The feed clients and detection engines it reuses are vendored in
+`pillar_hub/_vendor/` (provenance in its README), so the hub server is a plain
+data server with no agent on it.
+
 ```sh
-# 1. the hub needs the Pillar client package (for the feed clients and engines)
-git clone https://github.com/FosterG4/Pillar.git /opt/pillar-src
-python3 -m venv /opt/pillar-hub/venv
-/opt/pillar-hub/venv/bin/pip install -e /opt/pillar-src
-/opt/pillar-hub/venv/bin/pip install -e .
+git clone https://github.com/FosterG4/Pillar-Hub.git /opt/pillar-hub-src
+
+# 1. install (venv, service account, dirs, units, nginx site)
+sh /opt/pillar-hub-src/deploy/hub/install.sh
 
 # 2. collect once, then on a timer
-pillar-hub collect --once
+sudo -u pillar-hub /opt/pillar-hub/venv/bin/pillar-hub collect --once
 
 # 3. build, gate, sign (offline), publish
-pillar-hub build
-pillar-hub qa --snapshot <built dir>
-pillar-hub sign --snapshot <built dir> --key /offline/signing.key
-pillar-hub publish --snapshot <built dir> --channel stable
+sudo -u pillar-hub /opt/pillar-hub/venv/bin/pillar-hub build
+sudo -u pillar-hub /opt/pillar-hub/venv/bin/pillar-hub qa --snapshot <built dir>
+pillar-hub sign --snapshot <built dir> --key /offline/signing.key   # on the OFFLINE machine
+sudo -u pillar-hub /opt/pillar-hub/venv/bin/pillar-hub publish --snapshot <built dir> --channel stable
 ```
 
 ## The lifecycle is split on purpose
@@ -114,7 +120,7 @@ The hub is a supply-chain point, so the controls are not optional:
 | Malformed or hostile archives | size/count caps, path flattening, no symlinks, no `..` |
 | A bad but correctly signed bundle (human error) | QA gate, `canary` channel first, one-command rollback |
 | MITM | HTTPS **and** signature; TLS alone is not enough |
-| A poisoned hash causing mass quarantine | hash allowlist on the client, hub-side safe-hash list in the builder |
+| A poisoned hash causing mass quarantine | **Not implemented yet** — no hash allowlist on the client and no safe-hash list in the builder. Tracked in `AGENTS.md` › Known gaps. Until it exists, a hash match alone can quarantine a benign file, mitigated only by trusting the upstream feeds. |
 
 ## Legal
 

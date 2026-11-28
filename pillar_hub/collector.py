@@ -227,11 +227,22 @@ class HubCollector:
             self.mb_batches = MalwareBazaarBatchClient(cache, self.http)
 
     def _make_http_client(self) -> httpx.Client:
-        """Build the shared client, with the one global rate limiter attached."""
+        """Build the shared client, with the one global rate limiter attached.
+
+        ``trust_env=False`` is deliberate: the hub talks to four fixed upstream
+        hosts. Honouring ``HTTP_PROXY`` would let an environment variable redirect
+        keyed requests through a third party, and it also made the rate-limiter
+        tests depend on the developer's shell -- httpx mounts a proxy transport at
+        construction that then takes priority over an injected mock. An operator
+        who genuinely needs an egress proxy can set it in the unit and pass it
+        explicitly; silently inheriting one is the wrong default for a component
+        that carries feed credentials.
+        """
         return RateLimitedClient(
             self.settings.upstream_min_gap_seconds,
             timeout=HTTP_TIMEOUT_SECONDS,
             follow_redirects=True,
+            trust_env=False,
         )
 
     # ------------------------------------------------------------------

@@ -86,12 +86,21 @@ def _mock_client(
 
     When ``base`` is a :class:`RateLimitedClient`, its rate limiter is what the test
     exercises; the transport only supplies canned responses.
+
+    ``trust_env=False`` is load-bearing. httpx mounts a proxy transport from
+    ``HTTP_PROXY``/``HTTPS_PROXY`` at construction, and that mount takes priority
+    over an ``_transport`` assigned afterwards -- so on a machine with a proxy set,
+    these tests tried to reach the real network through it and failed. A unit test
+    that depends on the developer's shell environment is not a unit test; a proxy
+    in the environment must never change the result.
     """
     transport = httpx.MockTransport(handler)
     if isinstance(base, RateLimitedClient):
+        # trust_env cannot be changed after construction (httpx exposes it as a
+        # read-only property); the client is built with trust_env=False instead.
         base._transport = transport
         return base
-    return httpx.Client(transport=transport, timeout=HTTP_TIMEOUT_SECONDS)
+    return httpx.Client(transport=transport, timeout=HTTP_TIMEOUT_SECONDS, trust_env=False)
 
 
 def _collector(
@@ -208,7 +217,7 @@ def test_no_jobs_without_any_feed(
 
 def test_rate_limiter_spaces_requests(monkeypatch: pytest.MonkeyPatch) -> None:
     """Two back-to-back requests must be separated by at least the configured gap."""
-    calls = RateLimitedClient(2.0)
+    calls = RateLimitedClient(2.0, trust_env=False)
     calls._transport = httpx.MockTransport(lambda request: httpx.Response(200))
 
     # A controllable monotonic clock: the first send records t=0, the second starts
@@ -231,7 +240,7 @@ def test_rate_limiter_does_not_wait_once_the_gap_has_passed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A request that arrives after the gap is not delayed at all."""
-    calls = RateLimitedClient(2.0)
+    calls = RateLimitedClient(2.0, trust_env=False)
     calls._transport = httpx.MockTransport(lambda request: httpx.Response(200))
 
     now = {"t": 0.0}
@@ -249,7 +258,7 @@ def test_rate_limiter_does_not_wait_once_the_gap_has_passed(
 def test_rate_limiter_does_not_sleep_on_the_first_request(
     settings: HubSettings, cache: IntelCache
 ) -> None:
-    calls = RateLimitedClient(5.0)
+    calls = RateLimitedClient(5.0, trust_env=False)
     slept: list[float] = []
     calls.sleep = slept.append  # type: ignore[method-assign]
     calls._transport = httpx.MockTransport(lambda request: httpx.Response(200))
@@ -268,7 +277,7 @@ def test_rate_limiter_records_finish_time_even_on_failure(
     def _boom(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("upstream down", request=request)
 
-    calls = RateLimitedClient(1.0)
+    calls = RateLimitedClient(1.0, trust_env=False)
     calls._transport = httpx.MockTransport(_boom)
     slept: list[float] = []
     calls.sleep = slept.append  # type: ignore[method-assign]
@@ -282,7 +291,7 @@ def test_rate_limiter_records_finish_time_even_on_failure(
 
 
 def test_zero_gap_means_no_rate_limiting() -> None:
-    calls = RateLimitedClient(0.0)
+    calls = RateLimitedClient(0.0, trust_env=False)
     slept: list[float] = []
     calls.sleep = slept.append  # type: ignore[method-assign]
     calls._transport = httpx.MockTransport(lambda request: httpx.Response(200))
@@ -348,7 +357,7 @@ def test_rate_limiter_is_shared_by_every_feed(
             "otx_api_key": SecretStr(FAKE_OTX_KEY),
         }
     )
-    shared = _mock_client(lambda request: httpx.Response(200), base=RateLimitedClient(1.0))
+    shared = _mock_client(lambda request: httpx.Response(200), base=RateLimitedClient(1.0, trust_env=False))
     collector = _collector(settings, cache, shared)
 
     for client in (collector.mb, collector.otx, collector.yaraify, collector.urlhaus):

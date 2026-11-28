@@ -36,37 +36,38 @@ Do not create files outside your scope. Do not edit `pyproject.toml`, `README.md
 
 ## 0.1 Environment
 
-Python 3.12 venv already exists at `D:\project\Pillar-hub\.venv`, with `cryptography`, `zstandard`, `typer`,
-`httpx`, `pydantic`, `yara-python`, `pytest`, `ruff`, `mypy`, and the **Pillar** package installed from a
-**pinned copy** at `.pillar-pinned/` (git export of Pillar `5d6e185` — the commit `PILLAR-HUB-AGENTS.md` is
-written against).
+Python 3.12 venv at `D:\project\Pillar-hub\.venv` with `cryptography`, `zstandard`, `typer`, `httpx`,
+`pydantic`, `yara-python`, `pytest`, `ruff`, `mypy`.
 
-**Why pinned and not `D:\project\Pillar`:** the live Pillar working tree is being edited concurrently by
-another agent doing client-side H4 work. Depending on it means the hub test suite breaks whenever that tree is
-mid-edit (it really did: a syntax error in `pillar/config.py` broke every hub import). The pinned copy is a
-clean git export, is gitignored, and matches how the hub is deployed (Pillar installed at a released tag).
-Refresh it with `deploy/hub/dev-sync-pillar.ps1`.
+**The hub has no dependency on the `pillar` package.** Everything it needs from Pillar is vendored under
+`pillar_hub/_vendor/` (provenance table in `pillar_hub/_vendor/README.md`), and the rule pack, benign corpus and
+YARA denylist it owns live in `pillar_hub/data/`. The hub server is a plain data server with no agent on it.
 
-**Never hardcode `D:\project\Pillar` in hub code or tests.** Data paths come from `HubSettings`:
-`resolved_waf_rules_source` and `resolved_qa_benign_corpus_dir`, which resolve relative to the installed
-`pillar` package via `pillar_data_root()`. Do not write anything into the Pillar repo.
+**The gate that proves it:** the whole suite must pass with `pillar` **not installed**:
 
-That gives you the real upstream clients:
+```powershell
+.\.venv\Scripts\python.exe -c "import importlib.util; print(importlib.util.find_spec('pillar'))"  # -> None
+.\.venv\Scripts\python.exe -m pytest -o addopts= tests/hub
+```
+
+Do not add a `pillar` import to hub code, and **never hardcode `D:\project\Pillar`**. Data paths come from
+`HubSettings` (`resolved_waf_rules_source`, `resolved_qa_benign_corpus_dir`) or `HUB_DATA_DIR`.
+
+That gives you:
 
 ```python
-from pillar.config import Settings, load_settings, redact, Mode
-from pillar.intel.cache import IntelCache, Indicator
-from pillar.intel.scheduler import IntelScheduler
-from pillar.intel.malwarebazaar import MalwareBazaarClient
-from pillar.intel.otx import OtxClient
-from pillar.intel.yaraify import YaraifyClient, MAX_UNCOMPRESSED_BYTES, MAX_RULES
-from pillar.intel.urlhaus import UrlhausClient
-from pillar.intel.mb_batches import MalwareBazaarBatchClient
-from pillar.intel.fetch import get_scrubbed, FeedFetchError
-from pillar.waf.rules import RulePack, RulePackError, WAF targets/severities/actions
-from pillar.scanner.yara_engine import YaraEngine
-from pillar.scanner.pipeline import Scanner, Verdict, ScanResult
-from pillar.logging_setup import get_logger
+from pillar_hub._vendor.intel.cache import IntelCache, Indicator
+from pillar_hub._vendor.intel.malwarebazaar import MalwareBazaarClient
+from pillar_hub._vendor.intel.otx import OtxClient
+from pillar_hub._vendor.intel.yaraify import YaraifyClient, MAX_UNCOMPRESSED_BYTES, MAX_RULES
+from pillar_hub._vendor.intel.urlhaus import UrlhausClient
+from pillar_hub._vendor.intel.mb_batches import MalwareBazaarBatchClient
+from pillar_hub._vendor.intel.fetch import get_scrubbed, FeedFetchError
+from pillar_hub._vendor.waf.rules import RulePack, RulePackError
+from pillar_hub._vendor.scanner.yara_engine import YaraEngine
+from pillar_hub._vendor.scanner.pipeline import Scanner, Verdict, ScanResult
+from pillar_hub._vendor.logging_setup import get_logger
+from pillar_hub.settings import HubSettings, HUB_DATA_DIR
 ```
 
 **Verified API details** (do not re-derive, and do not call these as methods):
@@ -110,7 +111,7 @@ Required:
 | `hashes.sha256.bin.zst` | sorted, deduplicated 32-byte SHA-256 values, zstd-compressed |
 | `iocs.jsonl.zst` | one JSON object per line, zstd-compressed |
 | `yara-rules.tar.zst` | flat tar of `.yar` files, zstd-compressed |
-| `waf-rules.json` | same schema as `Pillar/waf/rules/builtin.json` |
+| `waf-rules.json` | same schema as Pillar's `waf/rules/builtin.json`; the hub ships a copy at `pillar_hub/data/waf-rules.json` |
 | `waf-rules.txt` | C-extension line format (§1.6) generated from the JSON |
 | `ml-supervised.json` | the seed supervised model, inspectable JSON (`pillar.waf.ml.supervised` format) |
 
@@ -303,7 +304,7 @@ Builder responsibilities (spec §4 table + §3):
 - YARA rules from the YARAify-extracted rules dir in the hub cache, tarred flat (`.yar` only, paths
   flattened to the basename — hostile path handling is the *client's* problem, but do not create a tar with
   `..` or absolute members);
-- WAF rules via `rules_convert` from `Pillar/waf/rules/builtin.json` plus any operator override dir;
+- WAF rules via `rules_convert` from `HUB_DATA_DIR/waf-rules.json` (a vendored copy of Pillar's `waf/rules/builtin.json`) plus any operator override dir;
 - the ML model from the supervised model path; if absent, `pillar.waf.ml.supervised.build_seed_model()` and
   serialize with the same format `SupervisedModel.save()` writes (pass an inspectable JSON dump — read
   `save()` and mirror it; do not `pickle`);
@@ -350,7 +351,7 @@ Checks, all mandatory (spec §4.1):
    absent, `YaraEngine.available` is `False` and QA check 3 must **degrade honestly**: report
    `rule_count=0`/`skipped_count=0` and a `checks` entry saying the compiler was unavailable. Never claim a
    compilation happened when it did not.
-4. **benign corpus**: scan every file in `Pillar/tests/corpus/benign/` with the candidate YARA rules and the
+4. **benign corpus**: scan every file in `HUB_DATA_DIR/benign-corpus/` (vendored copy of Pillar's `tests/corpus/benign/`) with the candidate YARA rules and the
    candidate WAF rules; any `MALICIOUS` verdict fails the build. Use
    `Scanner(cache=IntelCache(<empty temp db>), yara_engine=YaraEngine(<snapshot yara dir>))` so the shipped
    hash list cannot itself condemn a corpus file, and `YaraEngine.scan_data()` where a file trigger matters.
@@ -495,10 +496,10 @@ class HubSettings(BaseSettings):
     signing_key: Path | None = None
     public_keys: str = ""                   # comma-separated base64, for publisher verify
     min_client_version: str = "0.1.0"
-    qa_benign_corpus_dir: Path | None = None    # default: Pillar/tests/corpus/benign
+    qa_benign_corpus_dir: Path | None = None    # default: HUB_DATA_DIR/benign-corpus
     qa_max_skipped_rule_ratio: float = 0.10
     qa_max_item_drop_ratio: float = 0.25
-    waf_rules_source: Path | None = None    # default: Pillar/waf/rules/builtin.json
+    waf_rules_source: Path | None = None    # default: HUB_DATA_DIR/waf-rules.json
     ml_model_source: Path | None = None
     retain_snapshots: int = 5
     log_level: str = "INFO"
