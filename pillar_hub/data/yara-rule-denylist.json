@@ -28,6 +28,12 @@
       "reason": "Condition `2 of them and 1 of ($s0,$s1,$s2,$s3,$s4)` where those strings are ordinary HTML (\"</script>\", \"DOCTYPE html>\", \"<title>Sys</title>\", \"window.close()\").",
       "evidence": "analytics-gtm-newsletter-page.html and analytics-gtm-noscript-page.html (Google Tag Manager snippets) both reached MALICIOUS on the benign corpus.",
       "denied_at": "2026-11-28"
+    },
+    {
+      "file": "RANSOMWARE.yar",
+      "reason": "Condition `any of them` over generic words: \".onion\", \"torproject.org\", \"ransomware\", \"infected\", \"encrypted\". Any page mentioning encryption in passing is MALICIOUS.",
+      "evidence": "page-embedded-maps.html reached MALICIOUS on the benign corpus; it matches on \"encrypted-media\" in an iframe allow=\"...\" feature-policy attribute.",
+      "denied_at": "2026-11-28"
     }
   ]
 }
