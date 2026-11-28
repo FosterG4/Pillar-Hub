@@ -1,0 +1,382 @@
+"""``pillar-hub`` command line.
+
+The full lifecycle of a snapshot is deliberately split into separate commands so
+each one can run in a different trust domain:
+
+    collect  --network, upstream keys, writes only the hub cache DB
+    build    --local, turns the cache into a snapshot directory
+    qa       --local, refuses to let a bad snapshot go any further
+    sign     --OFFLINE, the only command that touches the private key
+    publish  --local, moves a signed snapshot into the web root
+    prune    --local, removes old snapshots no channel points at
+
+That split is the point of the design (``PILLAR-HUB-AGENTS.md`` §6): a
+compromised hub server holds a public key and unsigned build output, never the
+signing key. ``sign`` therefore needs no network and no web root, so it can run
+on a laptop or in a protected CI step instead.
+
+Every command exits non-zero on failure, because these run from systemd units
+and a CI gate that must not continue past a red QA result.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+import typer
+
+from pillar_common.bundle import (
+    MANIFEST_FILE,
+    SIGNATURE_FILE,
+    BundleError,
+    PartInfo,
+    dumps_manifest,
+    generate_keypair,
+    load_manifest,
+    load_private_key,
+    load_public_keys,
+    public_key_b64,
+    save_private_key,
+    sign_snapshot_dir,
+    snapshot_dir_name,
+    verify_snapshot_dir,
+)
+from pillar_hub import __version__
+from pillar_hub.logging import level_from_name, setup_hub_logging
+from pillar_hub.settings import HubSettings, load_hub_settings
+
+app = typer.Typer(
+    help="Pillar hub — collect threat intel, build and publish signed bundles",
+    no_args_is_help=True,
+)
+
+collect_app = typer.Typer(help="Collect from upstream feeds")
+app.add_typer(collect_app, name="collect")
+
+#: Snapshot name prefixes the builder and publisher use.
+SNAPSHOT_PREFIX = "snapshots"
+
+
+def _settings(env_file: str) -> HubSettings:
+    """Load settings and configure logging (every command needs both)."""
+    settings = load_hub_settings(env_file or None)
+    setup_hub_logging(settings, level_from_name(settings.log_level))
+    return settings
+
+
+def _fail(message: str) -> typer.Exit:
+    """Print an error to stderr and build the exit for the caller to raise."""
+    typer.secho(f"error: {message}", fg=typer.colors.RED, err=True)
+    return typer.Exit(code=1)
+
+
+def _echo_json(payload: object) -> None:
+    typer.echo(json.dumps(payload, indent=2, sort_keys=True, default=str))
+
+
+# ---------------------------------------------------------------------------
+# collect
+# ---------------------------------------------------------------------------
+
+
+def _run_collect(settings: HubSettings, *, forever: bool) -> None:
+    from pillar.intel.cache import IntelCache
+
+    from pillar_hub.collector import HubCollector
+
+    settings.ensure_dirs()
+    cache = IntelCache(settings.resolved_cache_db)
+    try:
+        hub = HubCollector(settings, cache)
+        if forever:
+            hub.run_forever()
+        else:
+            _echo_json(hub.sync_once())
+    finally:
+        cache.close()
+
+
+@collect_app.callback(invoke_without_command=True)
+def collect(
+    once: bool = typer.Option(  # noqa: B008
+        True,
+        "--once/--forever",
+        help="Run one pass (default) or keep collecting on the configured interval.",
+    ),
+    env_file: str = typer.Option("", "--env-file", help="Explicit .env file to load."),  # noqa: B008
+) -> None:
+    """Run feed syncs into the hub-local cache."""
+    _run_collect(_settings(env_file), forever=not once)
+
+
+# ---------------------------------------------------------------------------
+# build
+# ---------------------------------------------------------------------------
+
+
+@app.command()
+def build(
+    version: int = typer.Option(  # noqa: B008
+        0,
+        "--version",
+        help="Snapshot version (default: one above the highest already built).",
+    ),
+    channel: str = typer.Option("", "--channel", help="stable (default) or canary."),  # noqa: B008
+    output: str = typer.Option("", "--output", help="Override the build root."),  # noqa: B008
+    env_file: str = typer.Option("", "--env-file"),  # noqa: B008
+) -> None:
+    """Build a snapshot directory from the hub cache."""
+    from pillar.intel.cache import IntelCache
+
+    from pillar_hub.builder import Builder
+
+    settings = _settings(env_file)
+    settings.ensure_dirs()
+    cache = IntelCache(settings.resolved_cache_db)
+    try:
+        builder = Builder(settings, cache)
+        result = builder.build(
+            version=version or builder.next_version(),
+            channel=channel or settings.channel,
+            output_root=Path(output) if output else None,
+        )
+    except BundleError as exc:
+        raise _fail(str(exc)) from exc
+    finally:
+        cache.close()
+
+    # Write the manifest so qa/sign operate on real bytes on disk.
+    (result.snapshot_dir / MANIFEST_FILE).write_bytes(dumps_manifest(result.manifest))
+    typer.echo(f"built v{result.version} -> {result.snapshot_dir}")
+    _echo_json({k: v for k, v in result.part_sizes.items()})
+
+
+# ---------------------------------------------------------------------------
+# qa
+# ---------------------------------------------------------------------------
+
+
+@app.command()
+def qa(
+    snapshot: str = typer.Option(..., "--snapshot", help="Snapshot directory to check."),  # noqa: B008
+    previous: str = typer.Option("", "--previous", help="Previous snapshot dir for sanity checks."),  # noqa: B008
+    env_file: str = typer.Option("", "--env-file"),  # noqa: B008
+) -> None:
+    """Gate a built snapshot; exits non-zero when the snapshot must not ship."""
+    settings = _settings(env_file)
+    snapshot_dir = Path(snapshot)
+    if not (snapshot_dir / MANIFEST_FILE).is_file():
+        raise _fail(f"{snapshot_dir} has no {MANIFEST_FILE}; run `pillar-hub build` first")
+
+    manifest = load_manifest((snapshot_dir / MANIFEST_FILE).read_bytes())
+    result = _load_build_result(snapshot_dir, manifest)
+
+    from pillar_hub.qa import QaGate
+
+    gate = QaGate(
+        settings,
+        corpus_dir=settings.qa_benign_corpus_dir,
+        previous=_load_build_result(Path(previous), None) if previous else None,
+    )
+    report = gate.check(result)
+    _echo_json({"ok": report.ok, "checks": report.checks, "failures": report.failures})
+    if not report.ok:
+        typer.secho("QA gate FAILED — snapshot must not be published", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+    typer.secho("QA gate passed", fg=typer.colors.GREEN)
+
+
+def _load_build_result(snapshot_dir: Path, manifest: object) -> object:
+    """Build a BuildResult from a directory that is already on disk."""
+    from pillar_common.bundle import BuildResult
+
+    if manifest is None:
+        manifest = load_manifest((snapshot_dir / MANIFEST_FILE).read_bytes())
+    sizes = {
+        key: (snapshot_dir / info.file).stat().st_size
+        for key, info in manifest.parts.items()  # type: ignore[attr-defined]
+        if (snapshot_dir / info.file).is_file()
+    }
+    return BuildResult(
+        version=manifest.version,  # type: ignore[attr-defined]
+        snapshot_dir=snapshot_dir,
+        manifest=manifest,  # type: ignore[arg-type]
+        part_sizes=sizes,
+    )
+
+
+# ---------------------------------------------------------------------------
+# sign / verify
+# ---------------------------------------------------------------------------
+
+
+@app.command()
+def sign(
+    snapshot: str = typer.Option(..., "--snapshot", help="Snapshot directory to sign."),  # noqa: B008
+    key: str = typer.Option("", "--key", help="Private key path (default: PILLAR_HUB_SIGNING_KEY)."),  # noqa: B008
+    env_file: str = typer.Option("", "--env-file"),  # noqa: B008
+) -> None:
+    """Sign a snapshot's manifest. Run this OFFLINE."""
+    settings = _settings(env_file)
+    key_path = Path(key) if key else settings.signing_key
+    if key_path is None:
+        raise _fail("no signing key: pass --key or set PILLAR_HUB_SIGNING_KEY")
+    try:
+        private = load_private_key(key_path)
+        target = sign_snapshot_dir(Path(snapshot), private)
+    except BundleError as exc:
+        raise _fail(str(exc)) from exc
+    typer.echo(f"signed {snapshot} -> {target}")
+    typer.echo(f"public key: {public_key_b64(private)}")
+
+
+@app.command()
+def verify(
+    snapshot: str = typer.Option(..., "--snapshot", help="Snapshot directory to verify."),  # noqa: B008
+    env_file: str = typer.Option("", "--env-file"),  # noqa: B008
+) -> None:
+    """Verify a snapshot's signature and every part's hash."""
+    settings = _settings(env_file)
+    if not settings.public_keys:
+        raise _fail("no pinned public keys: set PILLAR_HUB_PUBLIC_KEYS")
+    try:
+        keys = load_public_keys(settings.public_keys)
+        manifest = verify_snapshot_dir(Path(snapshot), keys)
+    except BundleError as exc:
+        raise _fail(str(exc)) from exc
+    typer.secho(f"verified v{manifest.version} ({len(manifest.parts)} parts)", fg=typer.colors.GREEN)
+
+
+# ---------------------------------------------------------------------------
+# publish / prune / rollback
+# ---------------------------------------------------------------------------
+
+
+@app.command()
+def publish(
+    snapshot: str = typer.Option(..., "--snapshot", help="Signed snapshot directory."),  # noqa: B008
+    channel: str = typer.Option("", "--channel", help="Channel to point at this version."),  # noqa: B008
+    env_file: str = typer.Option("", "--env-file"),  # noqa: B008
+) -> None:
+    """Publish a signed snapshot and move the channel pointer last."""
+    from pillar_hub.publisher import Publisher
+
+    settings = _settings(env_file)
+    result = _load_build_result(Path(snapshot), None)
+    try:
+        destination = Publisher(settings).publish(result, channel=channel or settings.channel)  # type: ignore[arg-type]
+    except BundleError as exc:
+        raise _fail(str(exc)) from exc
+    typer.secho(f"published v{result.version} -> {destination}", fg=typer.colors.GREEN)  # type: ignore[attr-defined]
+
+
+@app.command()
+def rollback(
+    channel: str = typer.Option(..., "--channel"),  # noqa: B008
+    version: int = typer.Option(..., "--version", help="Version to point the channel back at."),  # noqa: B008
+    env_file: str = typer.Option("", "--env-file"),  # noqa: B008
+) -> None:
+    """Point a channel back at an already-published version."""
+    from pillar_hub.publisher import Publisher
+
+    settings = _settings(env_file)
+    try:
+        Publisher(settings).rollback(channel, version)
+    except BundleError as exc:
+        raise _fail(str(exc)) from exc
+    typer.secho(f"{channel} -> v{version}", fg=typer.colors.GREEN)
+
+
+@app.command()
+def prune(
+    keep: int = typer.Option(0, "--keep", help="Snapshots to retain (default from settings)."),  # noqa: B008
+    env_file: str = typer.Option("", "--env-file"),  # noqa: B008
+) -> None:
+    """Remove old snapshots that no channel points at."""
+    from pillar_hub.publisher import Publisher
+
+    settings = _settings(env_file)
+    removed = Publisher(settings).prune(keep=keep or settings.retain_snapshots)
+    _echo_json({"removed": removed})
+
+
+# ---------------------------------------------------------------------------
+# status / keygen
+# ---------------------------------------------------------------------------
+
+
+@app.command()
+def status(
+    env_file: str = typer.Option("", "--env-file"),  # noqa: B008
+) -> None:
+    """Show channel pointers, published versions and feed sync state."""
+    from pillar.intel.cache import IntelCache
+
+    settings = _settings(env_file)
+    web_root = settings.web_root
+    channels: dict[str, object] = {}
+    for pointer in sorted((web_root / "channels").glob("*.json")):
+        try:
+            channels[pointer.stem] = json.loads(pointer.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            channels[pointer.stem] = f"unreadable: {exc}"
+    published = (
+        sorted(p.name for p in (web_root / SNAPSHOT_PREFIX).iterdir() if p.is_dir())
+        if (web_root / SNAPSHOT_PREFIX).is_dir()
+        else []
+    )
+    sync_state: dict[str, object] = {}
+    if settings.resolved_cache_db.is_file():
+        cache = IntelCache(settings.resolved_cache_db)
+        try:
+            sync_state = {
+                name: {"last_sync": stamp, "items": items}
+                for name, (stamp, items) in cache.sync_state().items()
+            }
+        finally:
+            cache.close()
+    _echo_json(
+        {
+            "version": __version__,
+            "web_root": str(web_root),
+            "channels": channels,
+            "published": published,
+            "sync_state": sync_state,
+            "signing_key_configured": settings.signing_key is not None,
+            "public_keys_configured": bool(settings.public_keys),
+        }
+    )
+
+
+@app.command()
+def keygen(
+    out: str = typer.Option(..., "--out", help="Where to write the private key (never commit it)."),  # noqa: B008
+) -> None:
+    """Generate an ed25519 signing keypair; prints only the public key."""
+    path = Path(out)
+    try:
+        key = generate_keypair()
+        save_private_key(key, path)
+    except BundleError as exc:
+        raise _fail(str(exc)) from exc
+    typer.secho(f"private key written to {path} (mode 0600) — keep it OFFLINE", fg=typer.colors.YELLOW)
+    typer.echo(f"public key: {public_key_b64(key)}")
+    typer.echo("pin this in every client: PILLAR_HUB_PUBKEYS=<public key>")
+
+
+@app.command()
+def version() -> None:
+    """Print the hub version."""
+    typer.echo(f"pillar-hub {__version__}")
+
+
+def main() -> None:
+    """Entry point wrapper so tests can assert the exit code."""
+    app()
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())
