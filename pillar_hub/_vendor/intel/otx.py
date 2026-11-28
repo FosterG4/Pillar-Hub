@@ -41,12 +41,22 @@ class OtxClient:
         self._http.headers["X-OTX-API-KEY"] = api_key
 
     def sync_subscribed_pulses(self, min_interval: int = 600, pages: int = 5) -> int:
-        """Sync indicators from subscribed pulses (first N pages). Returns rows upserted."""
+        """Sync indicators from subscribed pulses (first N pages). Returns rows upserted.
+
+        Per-pulse failures are caught and skipped rather than propagated. OTX
+        regularly answers an individual pulse with 502/503/504, and letting one of
+        those abort the whole run threw away every pulse already fetched: on the
+        first real feed load a single 502 after 88 s discarded the entire OTX pass
+        and left the cache with the previous run's rows only. Partial data with a
+        warning is strictly better than no data, and it matches the collector's
+        own "continuing with stale cache" policy.
+        """
         state = self._cache.sync_state().get("otx_pulses")
         if state and time.time() - state[0] < min_interval:
             log.debug("otx: skipped, fetched %.0fs ago", time.time() - state[0])
             return 0
         total = 0
+        failed = 0
         for page in range(1, pages + 1):
             resp = self._http.get(
                 f"{BASE}/pulses/subscribed",
@@ -57,9 +67,25 @@ class OtxClient:
             if not results:
                 break
             for pulse in results:
-                total += self._sync_pulse_indicators(pulse["id"])
+                try:
+                    total += self._sync_pulse_indicators(pulse["id"])
+                except Exception as exc:  # noqa: BLE001 - one bad pulse is not fatal
+                    failed += 1
+                    log.warning(
+                        "OTX: pulse %s skipped after %s: %s",
+                        pulse.get("id", "?"),
+                        type(exc).__name__,
+                        str(exc).replace(str(self._api_key), "<redacted>"),
+                    )
         self._cache.mark_synced("otx_pulses", total)
-        log.info("OTX: %d indicators synced from subscribed pulses", total)
+        if failed:
+            log.warning(
+                "OTX: %d indicators from subscribed pulses (%d pulses skipped)",
+                total,
+                failed,
+            )
+        else:
+            log.info("OTX: %d indicators synced from subscribed pulses", total)
         return total
 
     def _sync_pulse_indicators(self, pulse_id: str) -> int:

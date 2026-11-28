@@ -773,3 +773,73 @@ def test_stop_is_idempotent(settings: HubSettings, cache: IntelCache) -> None:
     assert collector.sync_once() == {} or all(
         value == 0 for value in collector.sync_once().values()
     )
+
+
+# ---------------------------------------------------------------------------
+# OTX resilience: one bad pulse must not discard the whole pass
+# ---------------------------------------------------------------------------
+
+
+def test_otx_one_failing_pulse_does_not_abort_the_sync(
+    cache: IntelCache, tmp_path: Path
+) -> None:
+    """A single pulse answering 5xx must be skipped, not propagated.
+
+    Regression for the first real feed load: OTX answered one pulse with
+    ``502 Bad Gateway`` after 89 seconds, ``raise_for_status()`` propagated it out
+    of ``sync_subscribed_pulses``, and every pulse already fetched in that run was
+    thrown away -- the cache kept the *previous* run's rows. Partial data with a
+    warning is strictly better than no data.
+    """
+    from pillar_hub._vendor.intel.otx import OtxClient
+
+    pulses = [
+        {"id": "good-1"},
+        {"id": "bad", "indicators": 1},
+        {"id": "good-2"},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/pulses/subscribed" in url:
+            # First page only; page 2 returns empty so the loop stops.
+            if "page=2" in url:
+                return httpx.Response(200, json={"results": []})
+            return httpx.Response(200, json={"results": pulses})
+        if "/pulses/bad/indicators" in url:
+            return httpx.Response(502, text="upstream hiccup")
+        if "/pulses/good-1/indicators" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"type": "IPv4", "indicator": "203.0.113.10"},
+                    ],
+                    "next": None,
+                },
+            )
+        if "/pulses/good-2/indicators" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"type": "domain", "indicator": "example.invalid"},
+                    ],
+                    "next": None,
+                },
+            )
+        return httpx.Response(404)
+
+    client = OtxClient(
+        "test-token-not-a-real-credential-0000",
+        cache,
+        httpx.Client(transport=httpx.MockTransport(handler), trust_env=False),
+    )
+
+    written = client.sync_subscribed_pulses(min_interval=0)
+
+    # The two healthy pulses must have landed despite the middle one failing.
+    assert written >= 2
+    values = {row[0] for row in cache._conn.execute("SELECT value FROM indicators")}
+    assert "203.0.113.10" in values
+    assert "example.invalid" in values
