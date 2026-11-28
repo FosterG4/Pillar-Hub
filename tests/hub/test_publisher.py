@@ -83,9 +83,16 @@ def _make_snapshot(
     channel: str = "stable",
     previous: int | None = None,
     sign: bool = True,
+    salt: str = "",
 ) -> BuildResult:
-    """Write a complete snapshot dir under ``root`` and optionally sign it."""
+    """Write a complete snapshot dir under ``root`` and optionally sign it.
+
+    ``salt`` changes the part bytes while keeping the snapshot internally
+    consistent (manifest hashes + valid signature), which is what a conflicting
+    re-publish of the same version looks like from the publisher's point of view.
+    """
     created_at = datetime(2026, 11, 28, 9, 30, tzinfo=UTC) + timedelta(hours=version)
+    tag = f"v{version}{salt}"
     parts: dict[str, PartInfo] = {
         "hashes.sha256": _part(
             "hashes.sha256.bin.zst", bytes(range(32)) * version, items=version
@@ -102,7 +109,7 @@ def _make_snapshot(
             "waf-rules-c": "waf-rules.txt",
             "ml-supervised": "ml-supervised.json",
         }[part_key]
-        body = body + f"# v{version}\n".encode()
+        body = body + f"# {tag}\n".encode()
         files[filename] = body
         parts[part_key] = _part(filename, body, items=items)
 
@@ -330,10 +337,39 @@ def test_publish_refuses_conflicting_version(
     publisher = Publisher(hub_settings)
     publisher.publish(_make_snapshot(tmp_path / "a", version=5, key=signing_key))
 
-    # Same version number, different content, signed properly.
-    other = _make_snapshot(tmp_path / "b", version=5, key=signing_key)
-    with pytest.raises(PublishError):
+    # Same version number, different part bytes, still correctly signed -- the
+    # dangerous case: the bundle is valid, it just is not the one already served.
+    other = _make_snapshot(tmp_path / "b", version=5, key=signing_key, salt="-other")
+    conflicting = (other.snapshot_dir / "waf-rules.json").read_bytes()
+
+    with pytest.raises(PublishError, match="different content"):
         publisher.publish(other)
+
+    # The published copy is untouched: clients that accepted v5 keep seeing v5.
+    published = publisher.public_snapshot_dir(5)
+    assert published is not None
+    assert (published / "waf-rules.json").read_bytes() != conflicting
+
+
+def test_republish_identical_bytes_is_idempotent(
+    hub_settings: HubSettings, signing_key: Ed25519PrivateKey, tmp_path: Path
+) -> None:
+    """Byte-identical re-publish is a no-op, not an error: retries must be safe.
+
+    The publisher is expected to be re-runnable -- a failed pointer write, or the
+    same signed snapshot going to canary and then stable -- so identical content for
+    an existing version returns the existing directory instead of failing.
+    """
+    publisher = Publisher(hub_settings)
+    publisher.publish(_make_snapshot(tmp_path / "a", version=5, key=signing_key))
+    before = publisher.public_snapshot_dir(5)
+    assert before is not None
+
+    # A second, byte-identical build of the same version.
+    again = _make_snapshot(tmp_path / "b", version=5, key=signing_key)
+    destination = publisher.publish(again)
+
+    assert destination == before
 
 
 # ---------------------------------------------------------------------------
@@ -494,9 +530,14 @@ def test_prune_keeps_the_newest_and_removes_the_rest(
     remaining = sorted(
         p.name for p in (hub_settings.web_root / SNAPSHOTS_DIR).iterdir() if p.is_dir()
     )
-    # 7 is newest (always kept), 6 is the `previous` of 7 (always kept), 5 in keep=2.
-    assert removed == [1, 2, 3, 4]
-    assert [name[:7] for name in remaining] == ["v000005", "v000006", "v000007"]
+    # prune's documented rule: the `keep` most recent versions survive (6, 7), and
+    # protection only ever adds -- 7 is newest, 6 is the `previous` of 7. So 1-5 go.
+    assert removed == [1, 2, 3, 4, 5]
+    assert [name[:7] for name in remaining] == ["v000006", "v000007"]
+    # The channel pointer still resolves to a version that is on disk.
+    pointer = _read_pointer(hub_settings)
+    assert pointer["latest"] == 7
+    assert publisher.public_snapshot_dir(7) is not None
 
 
 def test_prune_never_removes_a_version_a_channel_points_at(

@@ -22,26 +22,19 @@ and a CI gate that must not continue past a red QA result.
 from __future__ import annotations
 
 import json
-import sys
-from datetime import UTC, datetime
 from pathlib import Path
 
 import typer
 
 from pillar_common.bundle import (
     MANIFEST_FILE,
-    SIGNATURE_FILE,
     BundleError,
-    PartInfo,
-    dumps_manifest,
     generate_keypair,
-    load_manifest,
     load_private_key,
     load_public_keys,
     public_key_b64,
     save_private_key,
     sign_snapshot_dir,
-    snapshot_dir_name,
     verify_snapshot_dir,
 )
 from pillar_hub import __version__
@@ -131,15 +124,19 @@ def build(
     """Build a snapshot directory from the hub cache."""
     from pillar.intel.cache import IntelCache
 
-    from pillar_hub.builder import Builder
+    from pillar_hub.builder import Builder, existing_versions
 
     settings = _settings(env_file)
     settings.ensure_dirs()
+    output_root = Path(output) if output else settings.resolved_build_root
+    # Default version: one above the highest already built, so a rebuild without
+    # an explicit --version never tries to overwrite an immutable snapshot.
+    chosen = version or (max(existing_versions(output_root), default=0) + 1)
+
     cache = IntelCache(settings.resolved_cache_db)
     try:
-        builder = Builder(settings, cache)
-        result = builder.build(
-            version=version or builder.next_version(),
+        result = Builder(settings, cache).build(
+            version=chosen,
             channel=channel or settings.channel,
             output_root=Path(output) if output else None,
         )
@@ -148,10 +145,10 @@ def build(
     finally:
         cache.close()
 
-    # Write the manifest so qa/sign operate on real bytes on disk.
-    (result.snapshot_dir / MANIFEST_FILE).write_bytes(dumps_manifest(result.manifest))
+    # The builder already wrote the canonical manifest bytes; never rewrite them
+    # here, or the bytes that get signed could differ from the bytes it wrote.
     typer.echo(f"built v{result.version} -> {result.snapshot_dir}")
-    _echo_json({k: v for k, v in result.part_sizes.items()})
+    _echo_json({k: v for k, v in sorted(result.part_sizes.items())})
 
 
 # ---------------------------------------------------------------------------
@@ -166,46 +163,37 @@ def qa(
     env_file: str = typer.Option("", "--env-file"),  # noqa: B008
 ) -> None:
     """Gate a built snapshot; exits non-zero when the snapshot must not ship."""
+    from pillar_hub.qa import QaGate, load_snapshot_result
+
     settings = _settings(env_file)
     snapshot_dir = Path(snapshot)
     if not (snapshot_dir / MANIFEST_FILE).is_file():
         raise _fail(f"{snapshot_dir} has no {MANIFEST_FILE}; run `pillar-hub build` first")
 
-    manifest = load_manifest((snapshot_dir / MANIFEST_FILE).read_bytes())
-    result = _load_build_result(snapshot_dir, manifest)
+    try:
+        result = load_snapshot_result(snapshot_dir)
+        previous_result = load_snapshot_result(Path(previous)) if previous else None
+        report = QaGate(
+            settings,
+            corpus_dir=settings.qa_benign_corpus_dir,
+            previous=previous_result,
+        ).check(result)
+    except BundleError as exc:
+        raise _fail(str(exc)) from exc
 
-    from pillar_hub.qa import QaGate
-
-    gate = QaGate(
-        settings,
-        corpus_dir=settings.qa_benign_corpus_dir,
-        previous=_load_build_result(Path(previous), None) if previous else None,
+    _echo_json(
+        {
+            "ok": report.ok,
+            "checks": report.checks,
+            "failures": report.failures,
+            "benign_corpus_files": report.benign_corpus_files,
+            "benign_malicious_verdicts": report.benign_malicious_verdicts,
+        }
     )
-    report = gate.check(result)
-    _echo_json({"ok": report.ok, "checks": report.checks, "failures": report.failures})
     if not report.ok:
         typer.secho("QA gate FAILED — snapshot must not be published", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1)
     typer.secho("QA gate passed", fg=typer.colors.GREEN)
-
-
-def _load_build_result(snapshot_dir: Path, manifest: object) -> object:
-    """Build a BuildResult from a directory that is already on disk."""
-    from pillar_common.bundle import BuildResult
-
-    if manifest is None:
-        manifest = load_manifest((snapshot_dir / MANIFEST_FILE).read_bytes())
-    sizes = {
-        key: (snapshot_dir / info.file).stat().st_size
-        for key, info in manifest.parts.items()  # type: ignore[attr-defined]
-        if (snapshot_dir / info.file).is_file()
-    }
-    return BuildResult(
-        version=manifest.version,  # type: ignore[attr-defined]
-        snapshot_dir=snapshot_dir,
-        manifest=manifest,  # type: ignore[arg-type]
-        part_sizes=sizes,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -262,15 +250,18 @@ def publish(
     env_file: str = typer.Option("", "--env-file"),  # noqa: B008
 ) -> None:
     """Publish a signed snapshot and move the channel pointer last."""
-    from pillar_hub.publisher import Publisher
+    from pillar_hub.publisher import Publisher, PublishError
+    from pillar_hub.qa import load_snapshot_result
 
     settings = _settings(env_file)
-    result = _load_build_result(Path(snapshot), None)
     try:
-        destination = Publisher(settings).publish(result, channel=channel or settings.channel)  # type: ignore[arg-type]
+        result = load_snapshot_result(Path(snapshot))
+        destination = Publisher(settings).publish(result, channel=channel or settings.channel)
+    except PublishError as exc:
+        raise _fail(f"refusing to publish: {exc}") from exc
     except BundleError as exc:
         raise _fail(str(exc)) from exc
-    typer.secho(f"published v{result.version} -> {destination}", fg=typer.colors.GREEN)  # type: ignore[attr-defined]
+    typer.secho(f"published v{result.version} -> {destination}", fg=typer.colors.GREEN)
 
 
 @app.command()
@@ -374,9 +365,9 @@ def version() -> None:
 
 
 def main() -> None:
-    """Entry point wrapper so tests can assert the exit code."""
+    """Entry point wrapper used by the console script."""
     app()
 
 
 if __name__ == "__main__":  # pragma: no cover
-    sys.exit(main())
+    main()

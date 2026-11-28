@@ -52,9 +52,52 @@ HTTP_TIMEOUT_SECONDS = 180.0
 #: :meth:`HubCollector.stop` takes effect promptly instead of after a full cycle.
 STOP_POLL_SECONDS = 5.0
 
-#: Loggers that must never record an upstream URL: ``httpx`` logs every request
-#: line at INFO, and the abuse.ch auth key is part of the URL path.
+#: Loggers that render a request URL: ``httpx`` logs every request line at INFO,
+#: and the abuse.ch auth key is part of the URL path.
 _URL_LOGGERS = ("httpx", "httpcore")
+
+
+class _DropRequestUrlLogs(logging.Filter):
+    """Drop the ``httpx``/``httpcore`` records that embed a keyed request URL.
+
+    Raising those loggers to WARNING is not enough on its own: anything that
+    reconfigures logging (a test, ``dictConfig``, an operator's ``--log-level
+    DEBUG``) can put them back to INFO and the key is written out. A filter on the
+    logger survives level changes, so the URL is redacted at the record, not just
+    suppressed. Non-URL records (errors, retries) still pass through.
+    """
+
+    #: ``httpx`` renders "HTTP Request: GET <url> \"HTTP/1.1 401 ...\"".
+    _REQUEST_LINE = "HTTP Request:"
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:  # pragma: no cover - defensive
+            return True
+        if self._REQUEST_LINE in message:
+            # Replace the whole line: the URL is the part that carries the secret
+            # and the method/status are already visible in the collector's own logs.
+            record.msg = "HTTP request completed (URL omitted: it may carry a credential)"
+            record.args = ()
+        return True
+
+
+_installed_url_filters: list[logging.Logger] = []
+
+
+def install_url_log_filters() -> None:
+    """Attach :class:`_DropRequestUrlLogs` to the URL-rendering loggers once."""
+    for name in _URL_LOGGERS:
+        logger = logging.getLogger(name)
+        if any(isinstance(existing, _DropRequestUrlLogs) for existing in logger.filters):
+            continue
+        logger.addFilter(_DropRequestUrlLogs())
+        # Keep the logger quiet by default as well; the filter is the guarantee and
+        # this is the courtesy that keeps a normal run's logs short.
+        if logger.level == logging.NOTSET:
+            logger.setLevel(logging.WARNING)
+        _installed_url_filters.append(logger)
 
 
 class RateLimitedClient(httpx.Client):
@@ -80,7 +123,10 @@ class RateLimitedClient(httpx.Client):
         super().__init__(**kwargs)
         self._min_gap_seconds = max(0.0, float(min_gap_seconds))
         self._lock = threading.Lock()
-        self._last_request_finished = 0.0
+        # ``None`` means "nothing sent yet". A sentinel is used rather than 0.0
+        # because 0.0 is a legal monotonic reading and would make the first gap
+        # silently disappear.
+        self._last_request_finished: float | None = None
         self._request_count = 0
         # Injected so tests assert the limiter without sleeping in real time.
         self.sleep: Callable[[float], None] = time.sleep
@@ -105,7 +151,7 @@ class RateLimitedClient(httpx.Client):
     ) -> httpx.Response:
         """Wait for the rate-limit gap, then send."""
         with self._lock:
-            if self._min_gap_seconds > 0.0 and self._last_request_finished > 0.0:
+            if self._min_gap_seconds > 0.0 and self._last_request_finished is not None:
                 remaining = self._min_gap_seconds - (
                     time.monotonic() - self._last_request_finished
                 )
@@ -141,6 +187,10 @@ class HubCollector:
         # Mirror IntelScheduler.__init__: one http client for every feed, and a
         # missing key disables only the feeds that need it. The keyless YARAify
         # pack must keep syncing even when no credential is configured.
+        #
+        # The URL log filter is installed even when a caller injects its own client:
+        # the leak is in what ``httpx`` logs, not in which client instance sends it.
+        install_url_log_filters()
         self.http = http if http is not None else self._make_http_client()
 
         auth_key = self._pillar.malwarebazaar_auth_key.get_secret_value()
@@ -178,9 +228,8 @@ class HubCollector:
 
     def _make_http_client(self) -> httpx.Client:
         """Build the shared client, with the one global rate limiter attached."""
-        for name in _URL_LOGGERS:
-            # A URL log line would carry the abuse.ch key in its path.
-            logging.getLogger(name).setLevel(logging.WARNING)
+        # A keyed export URL must never reach a log record (see the filter's docstring).
+        install_url_log_filters()
         return RateLimitedClient(
             self.settings.upstream_min_gap_seconds,
             timeout=HTTP_TIMEOUT_SECONDS,

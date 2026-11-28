@@ -41,6 +41,7 @@ from pillar_common.bundle import (
     ManifestError,
     load_manifest,
     load_public_keys,
+    sha256_file,
     verify_snapshot_dir,
 )
 from pillar_hub.settings import HubSettings
@@ -187,7 +188,9 @@ class Publisher:
         existing = self.public_snapshot_dir(manifest.version)
         if existing is not None:
             # Re-publishing the same version is allowed (canary -> stable, or a
-            # retry after a failed pointer write), but the bytes must agree.
+            # retry after a failed pointer write), but only when the bytes agree:
+            # a snapshot directory is immutable, so rewriting v5 with different
+            # content would silently change what clients may already have accepted.
             if _tree_digest(existing) != _tree_digest(source):
                 raise PublishError(
                     f"v{manifest.version} is already published as {existing.name} "
@@ -272,13 +275,21 @@ class Publisher:
     def prune(self, keep: int = 5) -> list[int]:
         """Remove old snapshot directories that no channel can reach.
 
-        ``keep`` is a *floor*, not a target: a version is never removed when
+        The retention rule, stated exactly, so ``keep`` cannot be misread:
 
-        * any ``channels/*.json`` points at it,
-        * it is the ``previous`` of any channel's latest version, or
-        * it is the highest version present at all,
+        * a version survives when it is one of the **``keep`` most recent**
+          versions present (a floor: ``keep=5`` means the newest five are kept);
+        * a version **always** survives when any ``channels/*.json`` points at it,
+          when it is the ``previous`` of any channel's published version, or when
+          it is the highest version present at all.
 
-        so a rollback stays possible even with ``keep=1``.
+        Protection only ever *adds* versions, so ``prune`` may leave more than
+        ``keep`` directories -- never fewer. ``keep`` is therefore a floor, not a
+        target: a rollback stays possible even with ``keep=1``, because the
+        version a channel points at and that version's predecessor are immune.
+
+        Returns:
+            The version numbers actually removed, in ascending order.
         """
         if keep < 1:
             raise PublishError(f"keep must be >= 1, got {keep}")
@@ -442,9 +453,16 @@ def _copy_tree(source: Path, destination: Path) -> None:
         shutil.copyfile(entry, destination / entry.name)
 
 
-def _tree_digest(root: Path) -> dict[str, int]:
-    """Cheap identity of a snapshot directory: ``{filename: size}``."""
-    return {entry.name: entry.stat().st_size for entry in root.iterdir() if entry.is_file()}
+def _tree_digest(root: Path) -> dict[str, str]:
+    """Content identity of a snapshot directory: ``{filename: sha256}``.
+
+    Content, not size: two builds of the same version could plausibly have equal
+    sizes and different bytes, and treating that as "identical" would defeat the
+    immutability check.
+    """
+    return {
+        entry.name: sha256_file(entry) for entry in root.iterdir() if entry.is_file()
+    }
 
 
 def _remove_tree(path: Path) -> None:

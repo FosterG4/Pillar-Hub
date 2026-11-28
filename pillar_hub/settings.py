@@ -15,10 +15,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
+from pillar.config import Settings as PillarSettings
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
-
-from pillar.config import Settings as PillarSettings
 
 
 class HubSettings(BaseSettings):
@@ -134,6 +133,25 @@ def pillar_data_root() -> Path:
     return Path(_pillar.__file__).resolve().parent.parent
 
 
+def _secret(value: object) -> str:
+    """Read a secret out of a field that may or may not still be a ``SecretStr``.
+
+    ``BaseSettings`` guarantees a ``SecretStr`` for values it validated, but
+    ``model_copy(update=...)`` -- the supported way to derive a variant of a
+    settings object -- assigns **without** running validators. A collector built
+    from such a copy would then hit ``AttributeError: 'str' object has no
+    attribute 'get_secret_value'`` at construction time, which is a confusing
+    failure a long way from its cause. Accept both shapes and keep the contract
+    (this module returns a plain ``str`` to Pillar's settings, which validate it
+    back into a ``SecretStr``).
+    """
+    if isinstance(value, SecretStr):
+        return value.get_secret_value()
+    if value is None:
+        return ""
+    return str(value)
+
+
 def pillar_settings(hub: HubSettings) -> PillarSettings:
     """Adapt hub settings to the ``pillar`` settings the feed clients expect.
 
@@ -141,8 +159,8 @@ def pillar_settings(hub: HubSettings) -> PillarSettings:
     client-only (API, watcher, remediation) is invented here.
     """
     return PillarSettings(
-        malwarebazaar_auth_key=hub.malwarebazaar_auth_key.get_secret_value(),
-        otx_api_key=hub.otx_api_key.get_secret_value(),
+        malwarebazaar_auth_key=_secret(hub.malwarebazaar_auth_key),
+        otx_api_key=_secret(hub.otx_api_key),
         state_dir=hub.state_dir,
         yara_rules_dir=hub.resolved_yara_rules_dir,
         mb_batches_enabled=hub.mb_batches_enabled,

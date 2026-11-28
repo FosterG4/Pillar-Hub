@@ -66,7 +66,6 @@ import logging
 import re
 import tarfile
 import tempfile
-from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
@@ -107,6 +106,9 @@ MAX_CORPUS_FILE_BYTES: Final = 8 * 1024 * 1024
 #: get a hostile archive past the build.
 MAX_TAR_MEMBERS: Final = 50_000
 MAX_TAR_UNCOMPRESSED_BYTES: Final = 256 * 1024 * 1024
+#: Upper bound on the decompressed tar itself, so a decompression bomb reaching
+#: QA cannot exhaust memory before the member caps are applied.
+MAX_TAR_BYTES: Final = MAX_TAR_UNCOMPRESSED_BYTES + 64 * 1024 * 1024
 
 #: Problems reported per check before the list is truncated (readability).
 MAX_REPORTED_PROBLEMS: Final = 10
@@ -400,18 +402,27 @@ def extract_yara_pack(snapshot_dir: Path, part: PartInfo, target_dir: Path) -> i
 
 
 def _manifest_versions_around(snapshot_dir: Path) -> list[tuple[int, Manifest]]:
-    """Load every sibling snapshot's manifest, newest version first.
+    """Load every *other* sibling snapshot's manifest, newest version first.
 
     Sibling directories are read through ``bundle.load_manifest`` rather than by
     parsing the directory name, so the version comes from the validated manifest
     (the timestamp part of the name is cosmetic, §1.1).
+
+    The candidate's own directory is skipped by path identity: comparing a
+    snapshot against itself would make check 6 fail for a perfectly good build.
     """
-    parent = Path(snapshot_dir).parent
+    snapshot = Path(snapshot_dir).resolve()
+    parent = snapshot.parent
     if not parent.is_dir():
         return []
     found: list[tuple[int, Manifest]] = []
     for entry in sorted(parent.iterdir()):
         if not entry.is_dir():
+            continue
+        try:
+            if entry.resolve() == snapshot:
+                continue
+        except OSError:  # pragma: no cover - defensive
             continue
         manifest_path = entry / bundle.MANIFEST_FILE
         if not manifest_path.is_file():
@@ -510,8 +521,8 @@ class QaGate:
     ) -> tuple[bool, dict[str, list[str]]]:
         """Verify every part on disk and parse the JSON artifacts.
 
-        Returns ``(ok, waf_lines)`` where ``waf_lines`` maps the parsed
-        ``waf-rules.txt`` view (raw text lines) so check 2 does not re-read it.
+        Returns ``(ok, artifact_lines)`` where ``artifact_lines`` maps the WAF
+        part keys to their raw text lines, so check 2 does not re-read them.
         """
         snapshot_dir = Path(result.snapshot_dir)
         problems: list[str] = []
@@ -559,19 +570,18 @@ class QaGate:
                                 f"model: {exc}"
                             )
 
-        if "waf-rules" in artifact_lines or (
-            snapshot_dir / _part_file(result, "waf-rules")
-        ).is_file():
-            waf_path = snapshot_dir / _part_file(result, "waf-rules")
+        # waf-rules.json must load through the *client's* loader.
+        waf_path = snapshot_dir / _part_file(result, "waf-rules")
+        if waf_path.is_file():
             try:
                 RulePack.load(waf_path)
             except Exception as exc:  # RulePackError and any re.error
                 problems.append(f"waf-rules.json does not load as a RulePack: {exc}")
 
-        ok = not problems
-        _record(checks, failed=problems, name=CHECK_PARTS)
+        note = f"{len(result.manifest.parts)} parts verified against the manifest"
+        _record(checks, failed=problems, name=CHECK_PARTS, note=note)
         failures.extend(f"{CHECK_PARTS}: {problem}" for problem in problems)
-        return ok, artifact_lines
+        return not problems, artifact_lines
 
     # -- check 2: WAF rules ------------------------------------------------
 

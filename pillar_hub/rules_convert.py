@@ -45,6 +45,8 @@ from typing import Final
 
 from pillar.waf.rules import RulePack, RulePackError, WafRule
 
+from pillar_common.bundle import BundleError
+
 #: Comment block every generated ``.txt`` starts with. Static: a timestamp here
 #: would make two builds of the same rules differ (spec §8).
 TXT_HEADER: Final = (
@@ -83,8 +85,19 @@ INLINE_CASELESS: Final = "(?i)"
 PYTHON_ONLY_INLINE_OPTIONS: Final = ("(?a", "(?u", "(?L")
 
 
-class ConversionError(Exception):
-    """A rule cannot be represented in the C extension's line format."""
+class ConversionError(BundleError):
+    """A rule cannot be represented in the C extension's line format.
+
+    This is a *build* failure, not an internal one. The C extension skips a rule
+    whose pattern will not compile, so a rule the line format cannot carry would
+    silently stop being enforced at runtime. Raising here turns that silent
+    failure into a refused snapshot.
+
+    It subclasses :class:`pillar_common.bundle.BundleError` so a caller that
+    catches the bundle-level error (the CLI, an operator's script) gets it too:
+    the invariant is that an unrepresentable rule aborts the build and can never
+    leave a half-built or rule-less snapshot behind.
+    """
 
 
 @dataclass(frozen=True)
@@ -416,7 +429,14 @@ def equivalence_report(pack: RulePack, lines: str) -> list[str]:
                 f"{','.join(parsed.sources) or '<nothing>'}, the pack targets "
                 f"{','.join(rule.targets)} require {','.join(expected_sources)}"
             )
-        expected_pattern = _pattern_for(rule)
+        # A rule whose JSON pattern is itself unrepresentable is a *problem to
+        # report*, not an exception: this function is the diagnostics pass, so
+        # it must always finish and say what is wrong with the artifact.
+        try:
+            expected_pattern = _pattern_for(rule)
+        except ConversionError as exc:
+            problems.append(f"line {number}: rule {rule.id!r} is not representable: {exc}")
+            continue
         if parsed.pattern != expected_pattern:
             problems.append(
                 f"line {number}: pattern for {rule.id!r} is {parsed.pattern!r}, "

@@ -104,8 +104,14 @@ YARA_SUFFIXES: Final = frozenset({".yar", ".yara"})
 SNAPSHOT_DIR_RE: Final = re.compile(r"^v(\d{6,})-(\d{8}T\d{6}Z)$")
 
 
-class BuilderError(Exception):
-    """The snapshot cannot be built: a missing input, or a refused overwrite."""
+class BuilderError(bundle.BundleError):
+    """The snapshot cannot be built: a missing input, or a refused overwrite.
+
+    A bundle-level failure rather than an internal crash: the CLI maps it to a
+    nonzero exit code and no snapshot is published. :class:`ConversionError`
+    subclasses :class:`~pillar_common.bundle.BundleError` as well, so catching
+    this hierarchy covers an unrepresentable WAF rule too.
+    """
 
 
 # --------------------------------------------------------------------------
@@ -659,8 +665,13 @@ class Builder:
 
         # 4. WAF rules: one JSON source, both artifacts generated from it.
         raw_pack, pack = self._waf_pack()
-        json_bytes = dumps_rule_source(raw_pack)
-        txt = render_txt(pack)
+        try:
+            json_bytes = dumps_rule_source(raw_pack)
+            txt = render_txt(pack)
+        except ConversionError as exc:
+            # A rule the line format cannot carry would be skipped fail-open by
+            # the C extension, so it must refuse the whole snapshot instead.
+            raise BuilderError(f"WAF rules cannot be converted: {exc}") from exc
         problems = equivalence_report(pack, txt)
         if problems:  # pragma: no cover - caught by QA first; fail closed anyway
             raise BuilderError(
