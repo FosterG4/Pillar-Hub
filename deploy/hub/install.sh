@@ -258,16 +258,32 @@ say "installing the Pillar feed clients"
 # The hub imports the real upstream clients and the YARA engine from Pillar, so the
 # client package has to be importable in this venv. It is NOT installed on the hub
 # as an agent -- only as a library.
+#
+# INSTALL IT EDITABLE (-e) when given a source tree. The hub also READS data files
+# that live beside the package rather than inside it:
+#
+#     waf/rules/builtin.json      the WAF rule pack the builder packages
+#     tests/corpus/benign/        the benign corpus the QA gate must scan
+#
+# A normal (wheel) install copies only the `pillar` package directory, so those
+# paths do not exist next to the installed module and the build fails with
+# "no WAF rule source configured and no Pillar builtin.json found". An editable
+# install leaves the package in the checkout, where the data files still are.
+#
+# Pass --pillar-src with a wheel instead (a .whl file) only if you also set
+# PILLAR_HUB_WAF_RULES_SOURCE and PILLAR_HUB_QA_BENIGN_CORPUS_DIR in hub.env.
 if [ -n "$PILLAR_SRC" ]; then
     [ -f "$PILLAR_SRC/pyproject.toml" ] || die "no pyproject.toml in --pillar-src $PILLAR_SRC"
-    ok "installing Pillar from: $PILLAR_SRC"
-    run "$VENV/bin/pip" install --quiet --upgrade "$PILLAR_SRC"
+    [ -d "$PILLAR_SRC/waf/rules" ] || warn "$PILLAR_SRC/waf/rules missing; the builder needs a WAF rule source"
+    [ -d "$PILLAR_SRC/tests/corpus/benign" ] || warn "$PILLAR_SRC/tests/corpus/benign missing; the QA gate needs a benign corpus"
+    ok "installing Pillar editable from: $PILLAR_SRC"
+    run "$VENV/bin/pip" install --quiet --editable "$PILLAR_SRC"
 elif [ "$DRY_RUN" -eq 1 ] || "$VENV/bin/python" -c 'import pillar' >/dev/null 2>&1; then
     ok "pillar package already importable in the venv"
 else
     die "the 'pillar' package is not importable in $VENV.
-     Pass --pillar-src DIR (the Pillar checkout or a wheel) so the hub can import
-     the feed clients and detection engines it reuses."
+     Pass --pillar-src DIR (the Pillar checkout) so the hub can import the feed
+     clients, the detection engines AND the rule/corpus data files it packages."
 fi
 
 say "installing Pillar hub"
