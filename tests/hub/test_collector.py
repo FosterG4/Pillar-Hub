@@ -843,3 +843,66 @@ def test_otx_one_failing_pulse_does_not_abort_the_sync(
     values = {row[0] for row in cache._conn.execute("SELECT value FROM indicators")}
     assert "203.0.113.10" in values
     assert "example.invalid" in values
+
+
+def test_otx_abandons_the_pass_after_consecutive_failures(
+    cache: IntelCache, tmp_path: Path
+) -> None:
+    """A flapping OTX must cost seconds, not the whole unit timeout.
+
+    Second real-load regression. Catching per-pulse errors was not enough: the
+    first fix still requested all 100 pulses, and with the collector's 180 s
+    timeout every 502 blocked for minutes, so the pass hit the unit's 1800 s
+    TimeoutStartSec and collection stopped completely -- a worse outcome than the
+    original crash, which at least exited. A bounded number of consecutive
+    failures now abandons the pass.
+    """
+    from pillar_hub._vendor.intel.otx import (
+        MAX_CONSECUTIVE_PULSE_FAILURES,
+        OtxClient,
+    )
+
+    # Many pulses, all failing: the loop must give up long before page 5.
+    pulses = [{"id": f"bad-{i}"} for i in range(40)]
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested.append(url)
+        if "/pulses/subscribed" in url:
+            if "page=1" in url:
+                return httpx.Response(200, json={"results": pulses})
+            return httpx.Response(200, json={"results": []})
+        return httpx.Response(502, text="gateway")
+
+    client = OtxClient(
+        "test-token-not-a-real-credential-0000",
+        cache,
+        httpx.Client(transport=httpx.MockTransport(handler), trust_env=False),
+    )
+
+    written = client.sync_subscribed_pulses(min_interval=0)
+
+    assert written == 0
+    pulse_calls = [u for u in requested if "/indicators" in u]
+    assert len(pulse_calls) == MAX_CONSECUTIVE_PULSE_FAILURES, (
+        f"expected the pass to stop after {MAX_CONSECUTIVE_PULSE_FAILURES} "
+        f"consecutive failures, made {len(pulse_calls)} pulse requests"
+    )
+
+
+def test_otx_uses_a_short_pulse_timeout() -> None:
+    """The per-request timeout must stay far below the collector's default.
+
+    The collector uses 180 s. With ~100 pulses a pass, an 180 s per-pulse timeout
+    lets a sick upstream exceed the unit's 1800 s TimeoutStartSec on its own.
+    """
+    from pillar_hub._vendor.intel.otx import PULSE_TIMEOUT_SECONDS
+
+    assert PULSE_TIMEOUT_SECONDS <= 30.0
+    # Worst case for a full pass must fit inside a 1800 s unit timeout with room
+    # for the other feeds.
+    from pillar_hub._vendor.intel.otx import PULSE_PAGES, PULSES_PER_PAGE
+
+    worst_case = PULSE_PAGES * PULSES_PER_PAGE * PULSE_TIMEOUT_SECONDS
+    assert worst_case < 1800, f"worst-case OTX pass is {worst_case}s"

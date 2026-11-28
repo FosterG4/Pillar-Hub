@@ -17,6 +17,32 @@ log = get_logger(__name__)
 
 BASE = "https://otx.alienvault.com/api/v1"
 
+#: Per-request timeout for OTX calls, deliberately much shorter than the
+#: collector's 180 s default.
+#:
+#: OTX answers an individual pulse with 502/503/504 often enough that a full pass
+#: meets several. With a 180 s timeout each of those blocks for up to three
+#: minutes, so 100 pulses (5 pages x 20) can spend longer than the unit's 1800 s
+#: TimeoutStartSec waiting for gateways that are never going to answer -- and the
+#: pass then dies on the service timeout without ever completing. OTX answers a
+#: healthy request in well under a second, so a short timeout costs nothing when
+#: upstream is fine and bounds the damage when it is not.
+#:
+#: 10 s keeps the absolute worst case (every pulse timing out) at
+#: 5 x 20 x 10 = 1000 s, inside the 1800 s unit timeout with room for the other
+#: feeds. A test asserts that arithmetic so it cannot drift back over the cap.
+PULSE_TIMEOUT_SECONDS = 10.0
+
+#: Pulses requested per page and pages per pass. Together they bound a pass at
+#: ~100 requests; with PULSE_TIMEOUT_SECONDS the worst case is well inside the
+#: unit timeout even if every pulse fails.
+PULSES_PER_PAGE = 20
+PULSE_PAGES = 5
+
+#: After this many consecutive pulse failures, stop asking for more pulses. A
+#: flapping upstream should cost a bounded number of timeouts, not a whole pass.
+MAX_CONSECUTIVE_PULSE_FAILURES = 5
+
 _HASH_TYPES = {
     "FileHash-SHA256": "sha256",
     "FileHash-SHA1": "sha1",
@@ -36,20 +62,29 @@ class OtxClient:
             raise ValueError("OTX API key is required (PILLAR_OTX_API_KEY)")
         self._api_key = api_key
         self._cache = cache
-        self._http = http or httpx.Client(timeout=60)
+        self._http = http or httpx.Client(timeout=PULSE_TIMEOUT_SECONDS)
         # the client always owns its auth header, even with an injected http client
         self._http.headers["X-OTX-API-KEY"] = api_key
 
-    def sync_subscribed_pulses(self, min_interval: int = 600, pages: int = 5) -> int:
+    def sync_subscribed_pulses(self, min_interval: int = 600, pages: int = PULSE_PAGES) -> int:
         """Sync indicators from subscribed pulses (first N pages). Returns rows upserted.
 
-        Per-pulse failures are caught and skipped rather than propagated. OTX
-        regularly answers an individual pulse with 502/503/504, and letting one of
-        those abort the whole run threw away every pulse already fetched: on the
-        first real feed load a single 502 after 88 s discarded the entire OTX pass
-        and left the cache with the previous run's rows only. Partial data with a
-        warning is strictly better than no data, and it matches the collector's
-        own "continuing with stale cache" policy.
+        Two failure modes are handled, both found on the first real feed load:
+
+        1. **One bad pulse must not discard the pass.** OTX regularly answers an
+           individual pulse with 502/503/504. Letting that propagate threw away
+           every pulse already fetched -- the cache kept the previous run's rows.
+        2. **A flapping upstream must not burn the whole pass.** The first version
+           caught the per-pulse error but still requested all 100 pulses, and with
+           the collector's 180 s timeout each failure blocked for minutes. The pass
+           then hit the unit's 1800 s TimeoutStartSec and never completed at all,
+           so collection stopped entirely rather than degrading. The timeout is now
+           short (PULSE_TIMEOUT_SECONDS) and
+           :data:`MAX_CONSECUTIVE_PULSE_FAILURES` consecutive failures abandon the
+           pass, so a sick OTX costs seconds, not half an hour.
+
+        Partial data with a warning is strictly better than none, and it matches the
+        collector's own "continuing with stale cache" policy.
         """
         state = self._cache.sync_state().get("otx_pulses")
         if state and time.time() - state[0] < min_interval:
@@ -57,10 +92,11 @@ class OtxClient:
             return 0
         total = 0
         failed = 0
+        consecutive = 0
         for page in range(1, pages + 1):
             resp = self._http.get(
                 f"{BASE}/pulses/subscribed",
-                params={"limit": 20, "page": page},
+                params={"limit": PULSES_PER_PAGE, "page": page},
             )
             resp.raise_for_status()
             results = resp.json().get("results", [])
@@ -69,14 +105,24 @@ class OtxClient:
             for pulse in results:
                 try:
                     total += self._sync_pulse_indicators(pulse["id"])
+                    consecutive = 0
                 except Exception as exc:  # noqa: BLE001 - one bad pulse is not fatal
                     failed += 1
+                    consecutive += 1
                     log.warning(
                         "OTX: pulse %s skipped after %s: %s",
                         pulse.get("id", "?"),
                         type(exc).__name__,
                         str(exc).replace(str(self._api_key), "<redacted>"),
                     )
+                    if consecutive >= MAX_CONSECUTIVE_PULSE_FAILURES:
+                        log.warning(
+                            "OTX: %d pulse failures in a row; abandoning this pass "
+                            "instead of spending the whole unit timeout on a sick upstream",
+                            consecutive,
+                        )
+                        self._cache.mark_synced("otx_pulses", total)
+                        return total
         self._cache.mark_synced("otx_pulses", total)
         if failed:
             log.warning(
