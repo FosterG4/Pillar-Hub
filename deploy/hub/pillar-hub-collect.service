@@ -1,0 +1,82 @@
+[Unit]
+Description=Pillar hub feed collection (single pass)
+Documentation=https://github.com/FosterG4/Pillar-Hub
+After=network-online.target
+Wants=network-online.target
+# This is the hub's *own* unit tree: the hub is its own server and is not part of
+# pillar.target (that target belongs to the cPanel agent install). On a hub host
+# only pillar-hub-collect.timer is enabled.
+
+[Service]
+Type=oneshot
+# The hub is a supply-chain service, not a cPanel host: it runs as its own
+# unprivileged account and never touches /home or any customer data.
+User=pillar-hub
+Group=pillar-hub
+EnvironmentFile=-/etc/pillar-hub/hub.env
+# PILLAR_HUB_STATE_DIR / PILLAR_HUB_WEB_ROOT come from the env file above; the
+# working directory is only the fallback so a bare `pillar-hub collect` finds a
+# writable cwd when someone starts the unit by hand.
+WorkingDirectory=/var/lib/pillar-hub
+ExecStart=/opt/pillar-hub/venv/bin/pillar-hub collect --once
+
+# A first pass downloads the MalwareBazaar full export, the URLhaus CSV and the
+# YARAify rule pack. That is minutes, not seconds; the client unit uses 1800 s for
+# the same reason.
+TimeoutStartSec=1800
+
+# --- Hardening ---
+# Copied in spirit from Pillar's deploy/systemd/pillar-intel.service, but this unit
+# is *less* privileged in one respect that matters: the hub has no /home mount to
+# reason about and no privileged remediation helper, so ProtectHome=yes (not
+# read-only) is correct here -- nothing legitimate on this server reads a home
+# directory.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RemoveIPC=yes
+# The hub writes exactly two trees: its state dir (SQLite cache + build output)
+# and, on `publish`, the nginx web root. Both are hub-local.
+#
+# The `-` prefix on the web root is load-bearing, not cosmetic: a leading dash
+# makes systemd tolerate a missing path. The web root is only needed once the
+# operator runs `pillar-hub publish`, and install.sh may create it after this unit
+# first starts; without the dash a missing /var/www/pillar-hub aborts the unit with
+# 226/NAMESPACE before ExecStart runs (that exact failure happened in the Pillar
+# repo). The state dir is created by install.sh and is *not* optional, so it stays
+# unprefixed and a broken install fails loudly instead of silently losing the cache.
+ReadWritePaths=/var/lib/pillar-hub
+ReadWritePaths=-/var/www/pillar-hub
+ReadWritePaths=-/var/log/pillar-hub
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# MemoryDenyWriteExecute is deliberately NOT set: it makes CPython 3.12 fail to
+# start threads with "RuntimeError: can't start new thread", which breaks httpx's
+# connection pool and the collector loop entirely. Pillar's own unit documents the
+# same finding; do not reintroduce it without re-testing under this unit tree.
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# A full MalwareBazaar export is parsed in memory; 1G is generous and keeps a
+# runaway parse from taking the host down.
+MemoryMax=1G
+CPUQuota=80%
+# The feeds are the only outbound dependency; a hung upstream must not wedge the
+# unit past its timer tick.
+TimeoutStopSec=60
+
+[Install]
+# Started by the timer, not at boot: `systemctl enable pillar-hub-collect.timer`
+# is the only enable step an operator needs.
+WantedBy=multi-user.target

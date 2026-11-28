@@ -37,8 +37,21 @@ Do not create files outside your scope. Do not edit `pyproject.toml`, `README.md
 ## 0.1 Environment
 
 Python 3.12 venv already exists at `D:\project\Pillar-hub\.venv`, with `cryptography`, `zstandard`, `typer`,
-`httpx`, `pydantic`, `pytest`, `ruff`, `mypy`, and the **Pillar** package installed as an editable install
-(`pip install -e D:\project\Pillar`). That gives you the real upstream clients:
+`httpx`, `pydantic`, `yara-python`, `pytest`, `ruff`, `mypy`, and the **Pillar** package installed from a
+**pinned copy** at `.pillar-pinned/` (git export of Pillar `5d6e185` — the commit `PILLAR-HUB-AGENTS.md` is
+written against).
+
+**Why pinned and not `D:\project\Pillar`:** the live Pillar working tree is being edited concurrently by
+another agent doing client-side H4 work. Depending on it means the hub test suite breaks whenever that tree is
+mid-edit (it really did: a syntax error in `pillar/config.py` broke every hub import). The pinned copy is a
+clean git export, is gitignored, and matches how the hub is deployed (Pillar installed at a released tag).
+Refresh it with `deploy/hub/dev-sync-pillar.ps1`.
+
+**Never hardcode `D:\project\Pillar` in hub code or tests.** Data paths come from `HubSettings`:
+`resolved_waf_rules_source` and `resolved_qa_benign_corpus_dir`, which resolve relative to the installed
+`pillar` package via `pillar_data_root()`. Do not write anything into the Pillar repo.
+
+That gives you the real upstream clients:
 
 ```python
 from pillar.config import Settings, load_settings, redact, Mode
@@ -56,7 +69,10 @@ from pillar.scanner.pipeline import Scanner, Verdict, ScanResult
 from pillar.logging_setup import get_logger
 ```
 
-**Never modify `D:\project\Pillar`.** It is another team's working tree. Read it; do not write it.
+**Verified API details** (do not re-derive, and do not call these as methods):
+`YaraEngine.available`, `YaraEngine.rule_count` and `YaraEngine.skipped_count` are **properties**.
+`YaraEngine(<dir with no .yar files>)` falls back to `BUILTIN_RULES` (`rule_count` 1); `YaraEngine()` with no
+argument compiles 3 built-in rules. The benign corpus holds **42** files — count at runtime, never hardcode.
 
 ## 0.2 Commands every agent must run and paste output for
 
@@ -327,6 +343,13 @@ Checks, all mandatory (spec §4.1):
    than faking it.
 3. YARA pack compiles via `YaraEngine(snapshot_yara_dir)`; report `rule_count`/`skipped_count`; fail when
    skipped exceeds `settings.qa_max_skipped_rule_ratio` (default 0.10).
+
+   **Correction (verified against the installed Pillar):** `YaraEngine.available`, `.rule_count` and
+   `.skipped_count` are **properties**, not methods — use `engine.rule_count`, never `engine.rule_count()`.
+   `yara-python` is a dependency of the hub now (it must validate the packs it ships); when it is genuinely
+   absent, `YaraEngine.available` is `False` and QA check 3 must **degrade honestly**: report
+   `rule_count=0`/`skipped_count=0` and a `checks` entry saying the compiler was unavailable. Never claim a
+   compilation happened when it did not.
 4. **benign corpus**: scan every file in `Pillar/tests/corpus/benign/` with the candidate YARA rules and the
    candidate WAF rules; any `MALICIOUS` verdict fails the build. Use
    `Scanner(cache=IntelCache(<empty temp db>), yara_engine=YaraEngine(<snapshot yara dir>))` so the shipped

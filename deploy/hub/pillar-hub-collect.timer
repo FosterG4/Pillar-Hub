@@ -1,0 +1,29 @@
+[Unit]
+Description=Pillar hub feed collection cadence
+Documentation=https://github.com/FosterG4/Pillar-Hub
+# This is the hub's own timer. The client-side pillar-intel.timer belongs to the
+# cPanel agent install and must not be enabled on a hub host.
+
+[Timer]
+# First pass shortly after boot, then the configured cadence. The collector runs
+# every enabled feed once per tick and each feed client still honours its own
+# minimum interval (MalwareBazaar recent >= 5 min, full >= 24 h, OTX >= 60 min,
+# URLhaus/YARAify >= 5 min), so a frequent tick never exceeds the abuse.ch fetch
+# limits -- it just returns 0 for the feeds that are not due yet.
+#
+# FIVE MINUTES is the natural floor: URLhaus and YARAify regenerate on that
+# cadence. Shorten it and you only add no-op passes.
+OnBootSec=2min
+OnUnitActiveSec=5min
+# Spread the first request of many hubs so a shared upstream never sees a thundering
+# herd at the top of the minute.
+RandomizedDelaySec=60
+AccuracySec=1min
+# Persistent=true catches up a missed run after downtime. For a *collector* that is
+# the right trade: missing a tick means a stale cache, and one catch-up pass simply
+# honours the per-feed min-intervals and fetches what is due.
+Persistent=true
+Unit=pillar-hub-collect.service
+
+[Install]
+WantedBy=timers.target

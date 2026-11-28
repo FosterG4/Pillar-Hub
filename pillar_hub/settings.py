@@ -81,6 +81,26 @@ class HubSettings(BaseSettings):
     def resolved_build_root(self) -> Path:
         return self.build_root or (self.state_dir / "builds")
 
+    @property
+    def resolved_waf_rules_source(self) -> Path:
+        """The WAF rule pack to build from.
+
+        Defaults to the pack shipped with the **installed** Pillar package, not
+        a path hardcoded into this repo: the hub runs on its own server, where
+        Pillar is installed at a released tag (``pip install -e /opt/pillar-src``)
+        and there is no ``D:\\project\\Pillar`` checkout to point at.
+        """
+        if self.waf_rules_source is not None:
+            return self.waf_rules_source
+        return pillar_data_root() / "waf" / "rules" / "builtin.json"
+
+    @property
+    def resolved_qa_benign_corpus_dir(self) -> Path:
+        """The benign corpus the QA gate scans. Ships with the Pillar package."""
+        if self.qa_benign_corpus_dir is not None:
+            return self.qa_benign_corpus_dir
+        return pillar_data_root() / "tests" / "corpus" / "benign"
+
     def ensure_dirs(self) -> None:
         """Create the directories the hub writes to."""
         for path in (
@@ -89,6 +109,29 @@ class HubSettings(BaseSettings):
             self.resolved_build_root,
         ):
             path.mkdir(parents=True, exist_ok=True)
+
+
+def pillar_data_root() -> Path:
+    """Repository root of the installed ``pillar`` package.
+
+    The hub reads data files that live beside the package rather than inside it
+    (``waf/rules/builtin.json``, ``tests/corpus/benign/``). Resolving them
+    relative to the installed package keeps the hub working whether Pillar is
+    installed editable from a checkout or from a wheel in a fixed prefix.
+
+    Raises:
+        RuntimeError: when the package cannot be imported at all, which is a
+            deployment error worth failing loudly on.
+    """
+    try:
+        import pillar as _pillar
+    except ImportError as exc:  # pragma: no cover - deployment error
+        raise RuntimeError(
+            "the pillar package is not installed; the hub needs it for the feed "
+            "clients, the YARA engine and the WAF rules. Install it with "
+            "`pip install -e /path/to/Pillar`."
+        ) from exc
+    return Path(_pillar.__file__).resolve().parent.parent
 
 
 def pillar_settings(hub: HubSettings) -> PillarSettings:

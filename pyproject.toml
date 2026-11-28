@@ -16,6 +16,9 @@ dependencies = [
     "pydantic-settings>=2.3",
     "cryptography>=42",
     "zstandard>=0.22",
+    # The QA gate must compile the YARA pack it is about to publish; a snapshot
+    # would otherwise ship rules that were never checked.
+    "yara-python>=4.5",
 ]
 
 [project.optional-dependencies]
