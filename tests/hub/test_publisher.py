@@ -188,6 +188,43 @@ def test_publish_copies_snapshot_and_writes_pointer(
     assert pointer["manifest"] == f"{SNAPSHOTS_DIR}/{destination.name}/{MANIFEST_FILE}"
 
 
+_POSIX_ONLY = pytest.mark.skipif(
+    os.name == "nt",
+    reason=(
+        "Windows does not report POSIX modes: chmod(0o600) still reads back 0o666, so a "
+        "permission bug is invisible here. The real deployment (AlmaLinux) is where this "
+        "mattered -- publish succeeded and nginx 404'd every artifact."
+    ),
+)
+
+
+@_POSIX_ONLY
+def test_publish_makes_every_artifact_readable(
+    hub_settings: HubSettings, signing_key: Ed25519PrivateKey, tmp_path: Path
+) -> None:
+    """nginx runs as an unprivileged user: a 0600 artifact is a 404.
+
+    Regression for the first real deployment: publish succeeded, the pointer was
+    written, and nginx answered 404 for everything. `shutil.copyfile` does not
+    copy the mode, so published parts inherited the private build directory's
+    0600; `mkstemp` then created the pointer as 0600 too.
+
+    Skipped on Windows, which reports 0o666 for every file and therefore cannot
+    observe the bug at all.
+    """
+    publisher = Publisher(hub_settings)
+    destination = publisher.publish(
+        _make_snapshot(tmp_path / "build", version=9, key=signing_key)
+    )
+
+    published = [destination, *destination.iterdir()]
+    published.append(hub_settings.web_root / CHANNELS_DIR / "stable.json")
+
+    for path in published:
+        mode = path.stat().st_mode & 0o777
+        assert mode & 0o444 == 0o444, f"{path.name} is mode {mode:o}; nginx could not read it"
+
+
 def test_publish_leaves_no_staging_directories(
     hub_settings: HubSettings, signing_key: Ed25519PrivateKey, tmp_path: Path
 ) -> None:

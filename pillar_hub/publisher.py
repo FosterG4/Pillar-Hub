@@ -393,7 +393,14 @@ class Publisher:
 
     @staticmethod
     def _write_json_atomic(path: Path, payload: dict[str, object]) -> None:
-        """Write JSON so a reader sees the old file or the new one, never half."""
+        """Write JSON so a reader sees the old file or the new one, never half.
+
+        ``mkstemp`` creates the temp file mode ``0600`` and ``os.replace`` keeps
+        that mode, so the mode must be corrected *before* the rename -- otherwise
+        the channel pointer lands unreadable by nginx and every client gets 404
+        on the one file that tells it what to download. Found on the first real
+        deployment, where the snapshot parts were fixed but the pointer was not.
+        """
         path.parent.mkdir(parents=True, exist_ok=True)
         data = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode(
             "utf-8"
@@ -405,6 +412,7 @@ class Publisher:
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
+            temp_path.chmod(PUBLISHED_FILE_MODE)
             os.replace(temp_path, path)
         except BaseException:
             temp_path.unlink(missing_ok=True)
