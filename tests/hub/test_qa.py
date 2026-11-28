@@ -19,6 +19,7 @@ fake:
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import json
 import tarfile
@@ -26,7 +27,7 @@ from pathlib import Path
 
 import pytest
 import zstandard
-from pillar.intel.cache import IntelCache, Indicator
+from pillar.intel.cache import Indicator, IntelCache
 
 from pillar_common import bundle
 from pillar_common.bundle import BuildResult, PartInfo
@@ -45,8 +46,8 @@ from pillar_hub.qa import (
     measure_benign_corpus,
     resolve_benign_corpus,
 )
-from pillar_hub.settings import HubSettings
 from pillar_hub.rules_convert import TXT_HEADER
+from pillar_hub.settings import HubSettings
 from tests.hub.conftest import sha256_hex, write_rule_pack
 
 ALL_CHECKS = {CHECK_PARTS, CHECK_WAF, CHECK_YARA, CHECK_CORPUS, CHECK_DELTA, CHECK_VERSION}
@@ -187,7 +188,8 @@ class TestGatePassesAGoodSnapshot:
         settings = _settings(tmp_path)
         report = QaGate(settings).check(_build(settings))
         assert isinstance(report, QaReport)
-        with pytest.raises(Exception):
+        # A caller must not be able to flip `ok` after reading the checks.
+        with pytest.raises(dataclasses.FrozenInstanceError):
             report.ok = False  # type: ignore[misc]
 
     def test_checks_name_the_measured_numbers(self, tmp_path: Path):

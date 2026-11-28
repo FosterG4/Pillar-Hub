@@ -30,7 +30,7 @@ from pillar.intel.cache import Indicator, IntelCache
 from pillar.waf.ml.supervised import SupervisedModel
 
 from pillar_common import bundle
-from pillar_common.bundle import PART_KEYS, REQUIRED_PARTS, Manifest
+from pillar_common.bundle import PART_KEYS, REQUIRED_PARTS, BundleError, Manifest
 from pillar_hub.builder import (
     HASH_DIGEST_BYTES,
     PART_FILES,
@@ -44,6 +44,7 @@ from pillar_hub.builder import (
     sources_from_cache,
     supervised_model_bytes,
 )
+from pillar_hub.rules_convert import ConversionError
 from pillar_hub.settings import HubSettings
 from tests.hub.conftest import SAMPLE_PACK, sha256_hex, write_rule_pack
 
@@ -531,10 +532,6 @@ class TestBuild:
 
     def test_conversion_error_is_a_build_failure(self):
         """A caller catching the bundle/build hierarchy also catches conversion."""
-        from pillar_common.bundle import BundleError
-
-        from pillar_hub.rules_convert import ConversionError
-
         assert issubclass(ConversionError, BundleError)
         assert issubclass(BuilderError, BundleError)
 

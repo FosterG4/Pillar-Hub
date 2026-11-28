@@ -228,8 +228,6 @@ class HubCollector:
 
     def _make_http_client(self) -> httpx.Client:
         """Build the shared client, with the one global rate limiter attached."""
-        # A keyed export URL must never reach a log record (see the filter's docstring).
-        install_url_log_filters()
         return RateLimitedClient(
             self.settings.upstream_min_gap_seconds,
             timeout=HTTP_TIMEOUT_SECONDS,

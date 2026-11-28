@@ -304,13 +304,38 @@ def test_default_client_is_rate_limited(
     assert collector.http.min_gap_seconds == settings.upstream_min_gap_seconds
 
 
-def test_url_loggers_are_muted(settings: HubSettings, cache: IntelCache) -> None:
-    """httpx logs full request URLs at INFO; a keyed URL must never get there."""
-    logging.getLogger("httpx").setLevel(logging.INFO)
+def test_url_log_filter_redacts_httpx_request_lines(
+    settings: HubSettings, cache: IntelCache
+) -> None:
+    """The ``httpx`` INFO request line embeds the keyed URL; the filter must strip it.
 
-    HubCollector(settings, cache)
+    Level-raising alone is not a guarantee: any ``dictConfig`` or a test that sets
+    the logger back to INFO would restore the leak. The filter survives that, so this
+    test forces the level back to INFO and asserts the URL is still gone.
+    """
+    keyed = f"https://mb-api.abuse.ch/v2/files/exports/{FAKE_MB_KEY}/recent.csv"
+    logger = logging.getLogger("httpx")
+    logger.setLevel(logging.INFO)
 
-    assert logging.getLogger("httpx").level >= logging.WARNING
+    records: list[str] = []
+
+    class _Sink(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    sink = _Sink(level=logging.DEBUG)
+    logger.addHandler(sink)
+    try:
+        # Build the collector so the filter is installed.
+        HubCollector(settings, cache)
+        logger.info('HTTP Request: GET %s "HTTP/1.1 401 Unauthorized"', keyed)
+    finally:
+        logger.removeHandler(sink)
+
+    rendered = "\n".join(records)
+    assert records, "the httpx logger did not emit; the assertion would be vacuous"
+    assert FAKE_MB_KEY not in rendered, "the keyed URL reached a log record"
+    assert "URL omitted" in rendered
 
 
 def test_rate_limiter_is_shared_by_every_feed(
@@ -439,8 +464,23 @@ def captured_logs(settings: HubSettings) -> Any:
     :class:`~pillar_hub.logging.SecretRedactingFilter`, constructed from settings that
     carry the fake credentials, so the capture sees exactly what an operator's
     journal would.
+
+    Every global it touches (root handlers, per-logger handlers, levels,
+    ``propagate``) is snapshotted and restored, so this cannot leak logging state
+    into unrelated tests in the same session.
     """
-    setup_hub_logging(settings, level=logging.DEBUG)
+    root = logging.getLogger()
+    saved_root_handlers = list(root.handlers)
+    saved_root_level = root.level
+    saved = {
+        name: (
+            list(logging.getLogger(name).handlers),
+            logging.getLogger(name).level,
+            logging.getLogger(name).propagate,
+        )
+        for name in ("", "pillar_hub.collector", "pillar.intel", "httpx")
+    }
+
     # The filter is built from the secrets, so it must be built from settings that
     # actually hold them -- the keyless `settings` fixture would scrub nothing.
     secret_settings = settings.model_copy(
@@ -485,7 +525,48 @@ def captured_logs(settings: HubSettings) -> Any:
     finally:
         for logger, sink in installed:
             logger.removeHandler(sink)
-        logging.getLogger().handlers.clear()
+        for name, (handlers, level, propagate) in saved.items():
+            target = logging.getLogger(name)
+            target.handlers[:] = handlers
+            target.setLevel(level)
+            target.propagate = propagate
+        root.handlers[:] = saved_root_handlers
+        root.setLevel(saved_root_level)
+
+
+def test_setup_hub_logging_installs_a_redacting_handler(
+    settings: HubSettings,
+) -> None:
+    """The hub's logging setup redacts secrets in whatever it writes to stderr."""
+    import io
+
+    secret_settings = settings.model_copy(
+        update={"malwarebazaar_auth_key": SecretStr(FAKE_MB_KEY)}
+    )
+    captured = io.StringIO()
+    previous_handlers = list(logging.getLogger().handlers)
+    previous_level = logging.getLogger().level
+
+    try:
+        setup_hub_logging(secret_settings, level=logging.INFO)
+        root = logging.getLogger()
+        # Redirect the handler the setup installed, keeping its redacting filter.
+        assert root.handlers, "setup_hub_logging installed no handler"
+        for handler in root.handlers:
+            if isinstance(handler, logging.StreamHandler):
+                handler.setStream(captured)
+        logging.getLogger("pillar_hub.collector").error(
+            "keyed request failed: %s", FAKE_MB_KEY
+        )
+    finally:
+        root = logging.getLogger()
+        root.handlers[:] = previous_handlers
+        root.setLevel(previous_level)
+
+    written = captured.getvalue()
+    assert written, "nothing was written to the handler"
+    assert FAKE_MB_KEY not in written, "setup_hub_logging wrote a secret to stderr"
+    assert "<redacted>" in written
 
 
 def test_failing_keyed_request_never_logs_the_key(
