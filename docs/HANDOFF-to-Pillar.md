@@ -1,5 +1,14 @@
 # HANDOFF to the Pillar agent — client-side work (H4, H5, H6)
 
+> **Status: the hub side is DONE and pushed.** `https://github.com/FosterG4/Pillar-Hub`, branch `main`.
+> Gate: **295 tests pass**, `ruff check .` clean, `mypy` clean across 12 source files. The full lifecycle
+> (`keygen → build → qa → sign → publish → status → rollback`) has been run end to end, including the negative
+> cases: a tampered part is refused, publishing with no pinned key is refused, and a refused publish does not
+> move the channel pointer.
+>
+> This document is the brief for the work that belongs in the Pillar repo. Nothing here is speculative — the
+> bundle format, the verification library and the published web-root layout all exist and are tested.
+
 The hub is built in **this** repo (`Pillar-Hub`). The **client** side is not: it
 belongs in `https://github.com/FosterG4/Pillar`, because that is the code that
 ships to cPanel servers. This document is the contract for that work.
@@ -13,11 +22,46 @@ Read in this order:
    **"done" means pasted command output**.
 3. `docs/CONTRACT.md` in this repo, §1–2 — the frozen bundle format and the
    verification API. The client must implement *that* schema, not a variant.
-4. `pillar_common/bundle.py` in this repo — already written and tested. **Vendor
-   it**, do not reimplement it (see §1 below).
+4. `pillar_common/bundle.py` in this repo — already written and tested (538
+   lines). **Vendor it**, do not reimplement it (see §1 below).
 
 **Do not modify this repo to make the client work.** If the format genuinely
 cannot work client-side, message the hub agent and change the contract first.
+
+## 0. What the hub actually publishes (verified output)
+
+This is the exact shape a client will poll, from a real publish:
+
+```
+web/channels/stable.json
+  {"latest":1,"manifest":"snapshots/v000001-20261128T050813Z/manifest.json"}
+
+web/snapshots/v000001-20261128T050813Z/
+      1138  manifest.json          <- signed, canonical JSON
+        64  manifest.sig           <- raw ed25519 over the manifest bytes
+         9  hashes.sha256.bin.zst
+         9  iocs.jsonl.zst
+     73148  ml-supervised.json
+      5273  waf-rules.json         <- same schema as waf/rules/builtin.json
+      1928  waf-rules.txt          <- C extension line format
+        19  yara-rules.tar.zst
+```
+
+A real manifest, from that run (`jq`-pretty for reading; on the wire it is
+compact and sorted):
+
+```json
+{"channel":"stable","created_at":"2026-11-28T04:52:51Z","expires_at":"2026-12-05T04:52:51Z",
+ "min_client_version":"0.1.0","parts":{"hashes.sha256":{"file":"hashes.sha256.bin.zst","items":0,
+ "sha256":"6fb8…44cbd","size":9},"iocs":{…},"ml-supervised":{"items":2742,…},
+ "waf-rules":{"items":21,…},"waf-rules-c":{…},"yara-rules":{…}},
+ "previous":null,"qa":{"benign_corpus_files":42,"benign_malicious_verdicts":0,…},
+ "schema":1,"sources":{…},"version":1}
+```
+
+Note `qa` is **inside the signed bytes**: the benign-corpus measurement is part
+of what the signature covers, so a client is never trusting an unauthenticated
+claim. Your client can assert on it.
 
 ---
 
