@@ -91,6 +91,32 @@ def _run_collect(settings: HubSettings, *, forever: bool) -> None:
         cache.close()
 
 
+def _run_collect_rules(settings: HubSettings) -> None:
+    """Collect the pinned PHP/WordPress YARA sources into the structured tree.
+
+    Deliberately a **separate** path from the feed collection: the rule tree is a
+    pinned, deterministic artifact (see ``pillar_hub/collect/rules/sources.toml``)
+    and a source of supply-chain risk, so it is never pulled implicitly by a feed
+    cycle. An operator (or the opt-in timer) asks for it by name.
+    """
+    from pillar_hub.collect.rules.collector import CollectError, collect_rules
+
+    settings.ensure_dirs()
+    try:
+        report = collect_rules(rules_dir=settings.resolved_rules_dir)
+    except CollectError as exc:
+        # A collect failure must be loud: an empty tree would silently make the
+        # next build ship a snapshot with no external rules at all.
+        raise _fail(f"rule collection failed: {exc}") from exc
+    _echo_json(report.as_dict())
+    if not report.ok:
+        raise _fail(
+            "rule collection produced no usable tree "
+            f"(files={report.total_files}, "
+            f"compile_unavailable={report.compile_unavailable})"
+        )
+
+
 @collect_app.callback(invoke_without_command=True)
 def collect(
     once: bool = typer.Option(  # noqa: B008
@@ -98,10 +124,24 @@ def collect(
         "--once/--forever",
         help="Run one pass (default) or keep collecting on the configured interval.",
     ),
+    only: str = typer.Option(
+        "",
+        "--only",
+        help="Restrict the pass to one collector: 'rules' (pinned YARA sources).",
+    ),
     env_file: str = typer.Option("", "--env-file", help="Explicit .env file to load."),  # noqa: B008
 ) -> None:
     """Run feed syncs into the hub-local cache."""
-    _run_collect(_settings(env_file), forever=not once)
+    settings = _settings(env_file)
+    if only:
+        if only != "rules":
+            raise _fail(f"unknown --only value {only!r}; the only supported value is 'rules'")
+        if not once:
+            raise _fail("--only rules is a single pass; it has no --forever mode")
+        _run_collect_rules(settings)
+        return
+    _run_collect(settings, forever=not once)
+
 
 
 # ---------------------------------------------------------------------------

@@ -38,10 +38,31 @@ the loop.
 | File | Purpose |
 |---|---|
 | `pillar-hub-collect.service` | oneshot feed collection, hardened, `User=pillar-hub` |
-| `pillar-hub-collect.timer` | the collection cadence, `Persistent=true` |
+| `pillar-hub-collect.timer` | the feed collection cadence, `Persistent=true`, every 5 min |
+| `pillar-hub-rules.service` | oneshot **rule pack** collection (`collect --only rules`) |
+| `pillar-hub-rules.timer` | the rule pack cadence, `Persistent=true`, **daily** (opt-in) |
 | `nginx-pillar-hub.conf` | static-only server block; **no-cache** pointers, immutable `snapshots/` |
 | `install.sh` | POSIX `sh` installer, safe to re-run |
 | `pillar-hub.env.example` | empty placeholders for the two upstream keys only |
+
+### Two collectors, two cadences, on purpose
+
+The hub runs **two separate** collection units and they are not interchangeable:
+
+| | feeds (`pillar-hub-collect`) | rules (`pillar-hub-rules`) |
+|---|---|---|
+| Command | `collect --once` | `collect --only rules` |
+| Cadence | every 5 minutes | daily |
+| Writes | the cache DB (`hub.db`) | the rules tree (`rules/`) |
+| Changes | continuously — upstream updates these feeds constantly | **only when a human edits `sources.toml`** |
+
+That last row is the reason for the split. Every rule source is pinned to a fixed
+40-hex commit SHA, so the collector is deterministic: an unchanged pin produces a
+byte-identical tree. A five-minute rule pass would re-download ~8 MB and re-compile
+every candidate file to produce the same bytes.
+
+`collect --only rules` is **never** part of the default `collect` pass — running
+`pillar-hub collect` does not touch the rules tree.
 
 ---
 
@@ -135,6 +156,54 @@ limits; feeds that are not due simply return `0`. On top of that, one global rat
 limiter (`PILLAR_HUB_UPSTREAM_MIN_GAP_SECONDS`, default 2 s) spaces **every**
 upstream request, because the hub is now the only puller.
 
+### 3.1 Collect the curated rule pack (separate command)
+
+```sh
+sudo -u pillar-hub /opt/pillar-hub/venv/bin/pillar-hub collect --only rules
+```
+
+This is a **different collector** from the feed pass above and it is deliberately not
+part of it. It fetches each repository declared in
+`pillar_hub/collect/rules/sources.toml` at its pinned commit, filters it, compiles
+every candidate file on its own, and writes:
+
+```
+/var/lib/pillar-hub/rules/INDEX.json                       HC-3 index (tier, licence, sha256, rule_count)
+/var/lib/pillar-hub/rules/NOTICE.txt                       attribution notice
+/var/lib/pillar-hub/rules/<source_id>/<relative path>.yar  the rules, unmodified
+```
+
+That tree is the byte source for `yara-rules.tar.zst`: the builder ships
+`yara-rules/INDEX.json`, `yara-rules/NOTICE.txt` and
+`yara-rules/<source_id>/...`, so the metadata a client receives always describes the
+rules beside it. A file that fails to compile is **rejected and reported**, never
+rewritten — that is why `php-malware-finder` currently contributes nothing (its only
+kept rule needs a whitelist `include` the layout excludes).
+
+**When to run it:** after editing `sources.toml` (a new pin or a new source), and
+otherwise on the daily timer. It is idempotent and deterministic: an unchanged pin
+produces a byte-identical tree, and `INDEX.json` keeps its `generated_at` when the
+content has not changed.
+
+**Cadence:** `pillar-hub-rules.timer` runs it daily (`OnUnitActiveSec=1d`), *not*
+every five minutes. The content cannot change until a human edits a pinned SHA, so a
+frequent tick would only re-download and re-compile to the same bytes.
+`install.sh` seeds the tree and enables the timer; set
+`PILLAR_HUB_INSTALL_RULES_TIMER=0` during install to skip that and drive the collector
+yourself. To force a pass after editing the pins:
+
+```sh
+sudo systemctl start pillar-hub-rules.service
+sudo journalctl -u pillar-hub-rules -n 50
+```
+
+Without a rules tree the builder falls back to the legacy flat YARAify directory, and
+with `PILLAR_HUB_YARAIFY_ENABLED=false` (the default) that means the bundle carries
+**no** external YARA rules at all — the client still compiles its own built-in
+PHP/webshell pack, and the WAF rules and ML model still ship. That is a valid bundle,
+just a much smaller one. See [`docs/collector-audit.md`](../../docs/collector-audit.md)
+for why the upstream pack is off by default.
+
 ---
 
 ## 4. Build
@@ -162,6 +231,46 @@ previous one, which is what catches a truncated upstream download silently empty
 the blocklist.
 
 Exit code `0` means safe to sign. Anything else means fix the data, not the gate.
+
+### 5.1 The first publish after this change needs an explicit reason
+
+Replacing the 2,017-file upstream YARAify pack with the curated pack (~129 files) is
+a drop of roughly **94 %** in the `yara-rules` part. The delta check refuses any part
+that shrinks more than `PILLAR_HUB_QA_MAX_ITEM_DROP_RATIO` (default `0.25`), so **the
+first `qa` after this change will fail** with something like:
+
+```
+size_delta: part 'yara-rules' items dropped 94% (2017 -> 129), limit is 25%
+```
+
+That is the gate working, not a bug. Supply a specific, true reason:
+
+```sh
+# /etc/pillar-hub/hub.env
+PILLAR_HUB_QA_ACCEPT_RULE_DROP_REASON=replaced the Windows-PE YARAify pack with curated PHP/WordPress rules from 4 pinned sources
+```
+
+What that setting does, and what it does not:
+
+- it exempts **only** the `yara-rules` part — a truncated hash download is still
+  refused, even with the reason set;
+- it only applies when the part actually breaches the floor;
+- the reason is written into the manifest's **signed** `qa` block as
+  `accepted_rule_drop_reason`, so every client can see why the count fell;
+- it must state the real reason. Putting "n/a" in it defeats the entire point of the
+  gate, and the signed block makes that permanent in the published bundle.
+
+It is a one-time operator decision, not a standing permission: once the new baseline
+is published, later builds are compared against it and no longer trip the floor.
+
+### 5.2 A snapshot whose rules flag the benign corpus is refused outright
+
+Independently of the drop reason, `qa` refuses any snapshot whose manifest records
+`benign_malicious_verdicts != 0`, and it now re-measures all four `qa` counters
+(`benign_corpus_files`, `benign_malicious_verdicts`, `rule_count`, `skipped_count`)
+against the shipped archive instead of trusting the manifest's claim. A rule that
+condemns a benign file must be removed (via `pillar_hub/data/yara-rule-denylist.json`)
+or fixed upstream — never waved through.
 
 ---
 

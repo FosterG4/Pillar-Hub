@@ -1,0 +1,107 @@
+# Pinned YARA rule sources for the Pillar hub.
+#
+# Every field here was verified against the real repository on 2026-11-29 (see
+# docs/collector-audit.md and docs/handoff-rules-v1.md for the evidence).
+#
+# Rules for editing this file:
+#   * `ref` MUST be a full 40-hex commit sha. A branch or tag is rejected by
+#     sources.py: a moving ref is the supply-chain hole pinning exists to close.
+#     Update a pin only by an explicit change here, never automatically.
+#   * `id` becomes the tarball's top-level directory and the client's namespace
+#     prefix, so it must match [a-z0-9-]+ and be unique.
+#   * Rule file CONTENT is never modified. If a file needs an `include` that the
+#     exclude list removes, the file is rejected at compile time and reported;
+#     it is not rewritten.
+#
+# LICENSING IS NOT RESOLVED HERE. Several sources are copyleft while Pillar is
+# Apache-2.0. Human legal review is required before this bundle is distributed
+# outside the owner's own infrastructure — see docs/security-model.md.
+
+# ---------------------------------------------------------------------------
+# 1. signature-base — the webshell corpus that actually matters on a web host
+# ---------------------------------------------------------------------------
+# Verified: the four globs match 12 files at this commit (not 13 — the 13th match
+# the spec counted was `gen_webshells_ext_vars.yar`, which is excluded because it
+# needs LOKI/THOR external variables). There are NO wordpress/cms files in this
+# repo, so WordPress coverage comes from `pressidium` below.
+[[source]]
+id = "signature-base"
+repo = "Neo23x0/signature-base"
+ref = "fffcaa4d3931d791a2553f01457966144418a316"
+include = [
+  "yara/*webshell*.yar",
+  "yara/*php*.yar",
+  "yara/*wordpress*.yar",
+  "yara/*cms*.yar",
+]
+exclude = [
+  "yara/*_ext_vars.yar",
+  "yara/generic_anomalies.yar",
+  "yara/general_cloaking.yar",
+  "yara/thor_inverse_matches.yar",
+]
+license = "DRL-1.1"
+attribution = "Florian Roth / Nextron Systems"
+default_tier = "extended"
+note = "GitHub reports SPDX NOASSERTION; the repository carries DRL-1.1 text. DRL-1.1 requires attribution — human must confirm before distribution."
+
+# ---------------------------------------------------------------------------
+# 2. php-malware-finder — PHP obfuscation heuristics
+# ---------------------------------------------------------------------------
+# The repository is ARCHIVED (verified 2026-11-29). Pinned and acceptable, but it
+# will not receive fixes, so a human must decide whether to keep it long term.
+#
+# data/php.yar does `include "whitelist.yar"`. The whitelists are excluded here
+# because they are include dependencies, not standalone rules (H0 C6), which
+# means data/php.yar cannot compile standalone and is REJECTED with the compiler's
+# own error as its reason. That is the intended outcome: an empty source is
+# acceptable, a hacked-around one is not.
+[[source]]
+id = "php-malware-finder"
+repo = "jvoisin/php-malware-finder"
+ref = "87b6d7faa4829b1e1c7c8895ef33d2b84d00b11f"
+include = ["data/*.yar"]
+exclude = ["data/whitelist*.yar", "data/whitelists/**"]
+license = "LGPL-3.0"
+attribution = "Julien Voisin, Hugo Leisink, and contributors"
+default_tier = "extended"
+note = "Repository is ARCHIVED upstream. data/php.yar needs its whitelist include; expect it to be rejected, not shipped."
+
+# ---------------------------------------------------------------------------
+# 3. pressidium — WordPress/PHP-specific rules (the WP coverage)
+# ---------------------------------------------------------------------------
+# 14 rule files at this commit. Five live under Commons/ and carry the shared
+# detections; the rest are thin wrappers that `include` the Commons files plus
+# several top-level rule sets. All are included: the wrappers duplicate rules the
+# Commons files already define, which the duplicate-name report surfaces, and a
+# file that only exists to include others compiles to nothing and ships nothing.
+[[source]]
+id = "pressidium"
+repo = "pressidium/pressidium-yara-rules"
+ref = "3e59b43213507c1e49b0969a59a8eb6f62f89636"
+include = ["**/*.yar", "**/*.yara"]
+license = "GPL-3.0"
+attribution = "Pressidium"
+default_tier = "extended"
+note = "GitHub reports GPL-3.0 (the spec guessed GPL-2.0-or-later). Copyleft — human must confirm redistribution."
+
+# ---------------------------------------------------------------------------
+# 4. yara-forge core — per-rule licence, so per-rule selection
+# ---------------------------------------------------------------------------
+# The release asset is ONE combined file (packages/core/yara-rules-core.yar,
+# 7.7 MB, 5,078 rules), not a zip of rule files. It is split rule-by-rule, and a
+# rule is kept only when its own `meta` carries a clear licence AND its text
+# matches the filter. A rule whose licence metadata is "N/A" or missing is
+# dropped: per the spec, an empty source is acceptable, a wrong-licence one is not.
+[[source]]
+id = "yara-forge-core"
+kind = "release_asset"
+repo = "YARAHQ/yara-forge"
+tag = "20261122"
+asset = "yara-forge-rules-core.zip"
+asset_sha256 = "f88eb4ea361a4636021513dd71c3dfde0ca7af8d51e43ac9ccdfec9530dc3737"
+filter = "php|webshell|wordpress|wp-|cms"
+license = "per-rule"
+attribution = "YARA Forge (YARAHQ) and the original rule authors recorded in each rule's meta"
+default_tier = "extended"
+note = "Licence is per-rule: a rule whose meta has no clear licence is excluded. Splitting is required — the asset ships one combined rule file."

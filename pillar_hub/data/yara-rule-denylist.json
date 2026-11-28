@@ -34,6 +34,66 @@
       "reason": "Condition `any of them` over generic words: \".onion\", \"torproject.org\", \"ransomware\", \"infected\", \"encrypted\". Any page mentioning encryption in passing is MALICIOUS.",
       "evidence": "page-embedded-maps.html reached MALICIOUS on the benign corpus; it matches on \"encrypted-media\" in an iframe allow=\"...\" feature-policy attribute.",
       "denied_at": "2026-11-28"
+    },
+    {
+      "file": "Pressidium-common-shell-commands.yar",
+      "reason": "Defines `common_unix_commands`: 20 two-to-four character strings (`chmod`, `chown`, `cat`, `ps`, `rm`, `tar`, `zip`, `grep`, `find`, `mkdir`, `curl`, `wget` and their base64 twins such as `Y2htb2Q=`) with condition `1 of them`. A single ordinary shell word is enough to match.",
+      "evidence": "Denying it removes 306 matches across 34 of the 42 benign corpus files, including assets-bootstrap-5.3.3.min.js, analytics-gtag-and-pixels.js, analytics-gtm-newsletter-page.html and analytics-gtm-noscript-page.html. Shipped to a cPanel server it would condemn essentially every JS and CSS file a customer owns. Rule text is unmodified upstream content, so the rule cannot be fixed here (HC-3).",
+      "denied_at": "2026-11-29"
+    },
+    {
+      "file": "Pressidium-common-PHP-functions.yar",
+      "reason": "Defines `common_PHP_functions`: 52 ordinary PHP function-name strings with condition `3 of them`. Three common function names anywhere in a file is not evidence of anything on a PHP hosting server.",
+      "evidence": "36 matches across 4 benign corpus files: php-config-attachment-stream.php, php-config-invoice-pdf.php, php-config-legacy-admin-bootstrap.php and wordpress-wp-cron.php.",
+      "denied_at": "2026-11-29"
+    },
+    {
+      "file": "malware-unique-strings2.yar",
+      "reason": "Defines `malicious_PHP_code_snippet4` and `malicious_PHP_code_snippet5`. Both are `any of them and (1 of (common_encoding_php, obfuscated_common_encodings_php, Detect_Eval_Usage, common_unix_commands, ...))` — the second half is satisfied by the over-broad Commons rules above, so once one of those fires the snippet condition is irrelevant.",
+      "evidence": "4 matches each: snippet4 on analytics-gtag-and-pixels.js, analytics-gtm-newsletter-page.html, analytics-gtm-noscript-page.html and php-config-attachment-stream.php; snippet5 on init-php-defaults.ini, php-config-database-helper.php, php-config-invoice-pdf.php and shell-nightly-backup.sh.",
+      "denied_at": "2026-11-29"
+    },
+    {
+      "file": "malware-unique-strings3.yar",
+      "reason": "Defines `malicious_PHP_code_snippet6` and `malicious_PHP_code_snippet7`, same `any of them and (1 of (…common_unix_commands…))` shape as malware-unique-strings2.yar and unshippable for the same reason.",
+      "evidence": "snippet6 matches 4 benign corpus files (analytics-gtag-and-pixels.js, analytics-gtm-newsletter-page.html, analytics-gtm-noscript-page.html, php-config-attachment-stream.php); snippet7 matches 9, the same set plus further JS/CSS/PHP assets.",
+      "denied_at": "2026-11-29"
+    },
+    {
+      "file": "Magic-file-headers.yar",
+      "reason": "Not itself over-broad, but it `include`s Commons/Pressidium-common-shell-commands.yar and Commons/Pressidium-common-PHP-functions.yar. YARA `include` copies the included rules into this file's compilation unit, so the over-broad rules above execute under this file's namespace too. Denying the root without this consumer would ship the same detections under another name.",
+      "evidence": "Its namespace reported 38 corpus matches, all attributable to common_unix_commands and common_PHP_functions copied in by the include. With the roots denied it cannot compile (`can't open include file`), so it is excluded by the compile check and reported as skipped.",
+      "denied_at": "2026-11-29"
+    },
+    {
+      "file": "Potensialy-Malicious-includes.yar",
+      "reason": "Includes Commons/Pressidium-common-shell-commands.yar and Commons/Pressidium-common-PHP-functions.yar, so the over-broad rules execute under its namespace.",
+      "evidence": "38 corpus matches under this namespace, all from the included over-broad rules. Cannot compile once the roots are denied; excluded and reported as skipped.",
+      "denied_at": "2026-11-29"
+    },
+    {
+      "file": "Pressidium-commons-init.yar",
+      "reason": "An includer only: its body is five `include` lines for the Commons files and no rules of its own. It exists to pull the Commons set into one compilation unit.",
+      "evidence": "38 corpus matches under this namespace via the included over-broad rules. Cannot compile once the roots are denied; excluded and reported as skipped.",
+      "denied_at": "2026-11-29"
+    },
+    {
+      "file": "malware-unique-strings.yar",
+      "reason": "Includes the two over-broad Commons files, so their rules execute under this namespace as well.",
+      "evidence": "38 corpus matches under this namespace, all from common_unix_commands and common_PHP_functions. Cannot compile once the roots are denied; excluded and reported as skipped.",
+      "denied_at": "2026-11-29"
+    },
+    {
+      "file": "malware-unique-strings4.yar",
+      "reason": "Includes the two over-broad Commons files. Also one of the two files that define `malicious_PHP_code_snippet1` (the other is malware-unique-strings.yar) — reported as a cross-namespace duplicate, which is harmless once both are denied.",
+      "evidence": "38 corpus matches under this namespace, all from the included over-broad rules. Cannot compile once the roots are denied; excluded and reported as skipped.",
+      "denied_at": "2026-11-29"
+    },
+    {
+      "file": "malware-unique-strings5.yar",
+      "reason": "Includes the two over-broad Commons files.",
+      "evidence": "38 corpus matches under this namespace, all from the included over-broad rules. It also failed to compile during the live build for the same include reason. Cannot compile once the roots are denied; excluded and reported as skipped.",
+      "denied_at": "2026-11-29"
     }
   ]
 }

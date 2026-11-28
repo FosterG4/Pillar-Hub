@@ -60,6 +60,7 @@ with ``<?php``.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import logging
@@ -79,6 +80,7 @@ from pillar_hub._vendor.scanner.pipeline import Scanner, Verdict
 from pillar_hub._vendor.scanner.yara_engine import YaraEngine
 from pillar_hub._vendor.waf.rules import RuleEngine, RulePack
 from pillar_hub._vendor.waf.supervised import SupervisedModel
+from pillar_hub.collect.rules.compile_check import MemberEngine, rule_names
 from pillar_hub.rules_convert import (
     ConversionError,
     equivalence_report,
@@ -109,6 +111,13 @@ MAX_TAR_UNCOMPRESSED_BYTES: Final = 256 * 1024 * 1024
 #: Upper bound on the decompressed tar itself, so a decompression bomb reaching
 #: QA cannot exhaust memory before the member caps are applied.
 MAX_TAR_BYTES: Final = MAX_TAR_UNCOMPRESSED_BYTES + 64 * 1024 * 1024
+
+#: The tarball prefix HC-2 puts on every structured member.
+YARA_PREFIX: Final = "yara-rules/"
+
+#: Metadata members inside that prefix (HC-2/HC-3).
+YARA_INDEX_NAME: Final = "INDEX.json"
+YARA_NOTICE_NAME: Final = "NOTICE.txt"
 
 #: Problems reported per check before the list is truncated (readability).
 MAX_REPORTED_PROBLEMS: Final = 10
@@ -280,6 +289,103 @@ def measure_benign_corpus(
     )
 
 
+def measure_benign_corpus_members(
+    corpus_dir: Path,
+    *,
+    members: tuple[tuple[str, bytes], ...],
+    strip_prefix: str = "",
+    waf_pack: RulePack | None = None,
+    max_file_bytes: int = MAX_CORPUS_FILE_BYTES,
+) -> BenignScan:
+    """Scan the benign corpus with an explicit **member set**, not a directory.
+
+    This is the measurement the builder records in the manifest's ``qa`` block and
+    the one the QA gate re-runs, so both necessarily describe the same rules
+    (H0 §2b D5). It differs from :func:`measure_benign_corpus` only in *where the
+    rules come from*: here they are the exact ``(member name, content)`` pairs
+    that ship, compiled with :class:`~pillar_hub.collect.rules.compile_check.MemberEngine`.
+
+    Compiling a member set cannot suffer the "flat directory has no top-level
+    ``.yar`` files" failure that an extract-then-glob approach has with a
+    structured layout: the members are the unit, so a nested member is a rule like
+    any other.
+
+    Args:
+        corpus_dir: Directory of benign samples.
+        members: ``(member name, content)`` exactly as they will ship.
+        strip_prefix: A leading component to drop before deriving namespaces.
+        waf_pack: Candidate WAF rules, evaluated for evidence only.
+        max_file_bytes: Files larger than this are skipped.
+
+    Returns:
+        A :class:`BenignScan`; ``malicious_verdicts > 0`` must fail the gate.
+    """
+    corpus_dir = Path(corpus_dir)
+    files = _corpus_files(corpus_dir) if corpus_dir.is_dir() else []
+    if not files:
+        log.warning("benign corpus %s is empty or missing", corpus_dir)
+        return BenignScan(files=0, malicious_verdicts=0, waf_hits=0, details=[])
+
+    engine = MemberEngine(members=members, strip_prefix=strip_prefix)
+    waf_engine = RuleEngine(waf_pack) if waf_pack is not None else None
+    malicious = 0
+    waf_hits = 0
+    details: list[str] = []
+
+    with tempfile.TemporaryDirectory(prefix="pillar-qa-cache-") as tmp:
+        cache = IntelCache(Path(tmp) / "empty.db")
+        try:
+            scanner = Scanner(cache=cache, yara_engine=engine)  # type: ignore[arg-type]
+            for path in files:
+                try:
+                    if path.stat().st_size > max_file_bytes:
+                        details.append(f"{path.name}: skipped, larger than {max_file_bytes} bytes")
+                        continue
+                except OSError as exc:  # pragma: no cover - racing delete
+                    details.append(f"{path.name}: unreadable ({exc})")
+                    continue
+
+                try:
+                    result = scanner.scan_file(path)
+                except Exception as exc:  # pragma: no cover - engine boundaries
+                    malicious += 1
+                    details.append(f"{path.name}: scan failed ({exc})")
+                    continue
+                if result.verdict == Verdict.MALICIOUS:
+                    malicious += 1
+                    details.append(
+                        f"{path.name}: MALICIOUS ({'; '.join(result.reasons) or 'no reason given'})"
+                    )
+
+                # Second look: scan the bytes as data, independent of the path.
+                try:
+                    payload = path.read_bytes()
+                except OSError as exc:  # pragma: no cover
+                    details.append(f"{path.name}: unreadable ({exc})")
+                    continue
+                if engine.available:
+                    data_matches = engine.scan_data(payload)
+                    if data_matches and result.verdict != Verdict.MALICIOUS:
+                        malicious += 1
+                        details.append(
+                            f"{path.name}: MALICIOUS by data scan "
+                            f"({', '.join(m.rule for m in data_matches)})"
+                        )
+
+                if waf_engine is not None:
+                    text = payload.decode("utf-8", errors="replace")
+                    waf_hits += _count_waf_block_hits(waf_engine, text)
+        finally:
+            cache.close()
+
+    return BenignScan(
+        files=len(files),
+        malicious_verdicts=malicious,
+        waf_hits=waf_hits,
+        details=details,
+    )
+
+
 def _count_waf_block_hits(engine: RuleEngine, text: str) -> int:
     """Count high-severity ``block`` WAF hits over the lines of one file."""
     count = 0
@@ -326,57 +432,150 @@ def load_snapshot_result(path: Path) -> BuildResult:
     )
 
 
-def extract_yara_pack(snapshot_dir: Path, part: PartInfo, target_dir: Path) -> int:
-    """Extract the shipped YARA tar into ``target_dir``; return the file count.
+def extract_yara_pack_members(
+    snapshot_dir: Path, part: PartInfo
+) -> list[tuple[str, bytes]]:
+    """Read the shipped YARA tar back as ``(member name, content)``.
 
-    The part is a **zstd-compressed tar**, and :mod:`tarfile` has no zstd
-    support on this Python version, so the stream is decompressed first and the
-    tar is read from memory (the pack is tens of megabytes at most, and the caps
-    below bound it).
+    The member set is the unit QA verifies, rather than a directory it extracts
+    into: a flat extraction of a structured pack finds no top-level ``.yar`` files
+    and would report "0 rules compiled" on a full pack — the silent-zero failure
+    (H0 §2b D5). Returning the members keeps the shipped bytes and the measured
+    bytes identical.
 
-    The builder must never *create* a hostile archive (§11), so reading it back
-    re-applies the client's rules instead of trusting the writer: absolute
-    member names, ``..`` components, links and other non-regular members are
-    refused, as are the member-count and uncompressed-size caps.
+    Only safe, HC-2-shaped members are accepted:
+
+    * a member must be a **regular file** — no symlinks, hardlinks or devices;
+    * its name must be an HC-2 member name: ``yara-rules/<path>`` or, for the
+      legacy flat layout, a bare basename;
+    * every path component must be non-empty and none may be ``.`` or ``..``, and
+      the name may not be absolute, carry a drive letter or use a backslash.
+
+    Caps on member count and uncompressed size mirror the client's extractor, so
+    QA cannot be used to get a hostile archive past the build.
 
     Raises:
-        ValueError: the archive contains a member that must never be shipped.
+        ValueError: the archive contains a member that must never be shipped, or
+            exceeds a cap.
         OSError: the part cannot be read or decompressed.
         tarfile.TarError: the decompressed payload is not a tar archive.
     """
     snapshot_dir = Path(snapshot_dir)
-    target_dir = Path(target_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
     raw = (snapshot_dir / part.file).read_bytes()
     payload = zstandard.ZstdDecompressor().decompress(raw, max_output_size=MAX_TAR_BYTES)
-    written = 0
+    members: list[tuple[str, bytes]] = []
     total = 0
     with tarfile.open(fileobj=io.BytesIO(payload), mode="r:") as archive:
-        members = archive.getmembers()
-        if len(members) > MAX_TAR_MEMBERS:
+        found = archive.getmembers()
+        if len(found) > MAX_TAR_MEMBERS:
             raise ValueError(
-                f"yara archive has {len(members)} members, cap is {MAX_TAR_MEMBERS}"
+                f"yara archive has {len(found)} members, cap is {MAX_TAR_MEMBERS}"
             )
-        for member in members:
-            name = member.name
+        for member in found:
             if member.isdir():
                 continue
             if not member.isfile():
-                raise ValueError(f"yara archive member {name!r} is not a regular file")
-            if "/" in name or "\\" in name or name in {"", ".", ".."}:
                 raise ValueError(
-                    f"yara archive member {name!r} is not a flat basename"
+                    f"yara archive member {member.name!r} is not a regular file"
                 )
+            name = _validate_member_name(member.name)
             total += member.size
             if total > MAX_TAR_UNCOMPRESSED_BYTES:
                 raise ValueError(
                     f"yara archive exceeds {MAX_TAR_UNCOMPRESSED_BYTES} uncompressed bytes"
                 )
             handle = archive.extractfile(member)
-            if handle is None:  # pragma: no cover - isfile() above implies a payload
+            if handle is None:  # pragma: no cover - isfile() implies a payload
                 raise ValueError(f"yara archive member {name!r} has no payload")
-            (target_dir / name).write_bytes(handle.read())
-            written += 1
+            members.append((name, handle.read()))
+    return members
+
+
+def _validate_member_name(name: str) -> str:
+    """Validate one archive member name and return it unchanged.
+
+    Accepts both layouts: the structured HC-2 name (``yara-rules/<source>/<file>``)
+    and the legacy flat basename. Everything dangerous is refused.
+
+    Raises:
+        ValueError: the name is not a safe member name.
+    """
+    if not name or name in {".", ".."}:
+        raise ValueError(f"yara archive member {name!r} has an empty or dot name")
+    if "\\" in name:
+        raise ValueError(f"yara archive member {name!r} uses a backslash")
+    if name.startswith("/"):
+        raise ValueError(f"yara archive member {name!r} is an absolute path")
+    if re.match(r"^[A-Za-z]:", name):
+        raise ValueError(f"yara archive member {name!r} starts with a drive letter")
+    components = name.split("/")
+    if any(component in {"", ".", ".."} for component in components):
+        raise ValueError(
+            f"yara archive member {name!r} has an empty, '.' or '..' component"
+        )
+
+    structured = name.startswith(YARA_PREFIX)
+    relative = name[len(YARA_PREFIX) :] if structured else name
+    if not relative:
+        raise ValueError(f"yara archive member {name!r} is the prefix itself")
+    allowed_metadata = {YARA_INDEX_NAME, YARA_NOTICE_NAME}
+    if relative in allowed_metadata:
+        return name
+    if not relative.lower().endswith((".yar", ".yara")):
+        raise ValueError(
+            f"yara archive member {name!r} is neither a rule file nor "
+            f"one of {sorted(allowed_metadata)}"
+        )
+    if structured:
+        # HC-2: "yara-rules/<source_id>/<path>"; a rule directly under the prefix
+        # would have no source, and the client derives its namespace from it.
+        if "/" not in relative:
+            raise ValueError(
+                f"yara archive member {name!r} is not <source_id>/<path> under "
+                f"{YARA_PREFIX!r}"
+            )
+        source_id = relative.split("/", 1)[0]
+        if not re.match(r"^[a-z0-9-]+$", source_id):
+            raise ValueError(
+                f"yara archive member {name!r} has an invalid source id {source_id!r}"
+            )
+    return name
+
+
+def extract_yara_pack(snapshot_dir: Path, part: PartInfo, target_dir: Path) -> int:
+    """Extract the shipped YARA tar into ``target_dir``; return the file count.
+
+    Kept for backward compatibility with callers that genuinely want files on
+    disk. It preserves the ``yara-rules/``-relative path for a structured pack, so
+    nested members land nested — flattening them here would reintroduce the
+    silent-zero bug this module exists to avoid.
+
+    Prefer :func:`extract_yara_pack_members`, which works on the member set and
+    cannot be defeated by a layout change.
+
+    Raises:
+        ValueError: the archive contains a member that must never be shipped.
+        OSError: the part cannot be read or decompressed.
+        tarfile.TarError: the decompressed payload is not a tar archive.
+    """
+    target_dir = Path(target_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    members = extract_yara_pack_members(snapshot_dir, part)
+    root = target_dir.resolve()
+    written = 0
+    for name, data in members:
+        relative = name[len(YARA_PREFIX) :] if name.startswith(YARA_PREFIX) else name
+        destination = (target_dir / relative).resolve()
+        # Compare resolved paths, not strings: the only way a member could escape
+        # is through a component this already rejected, so this is a belt-and-
+        # braces check against a future validation change.
+        if not str(destination).startswith(str(root) + "\\") and not str(
+            destination
+        ).startswith(str(root) + "/"):
+            raise ValueError(f"yara archive member {name!r} would escape the extract root")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(data)
+        written += 1
     return written
 
 
@@ -471,20 +670,48 @@ class QaGate:
         self._settings = settings
         self._corpus_dir = corpus_dir
         self._previous = previous
+        #: The corpus measurement from the current run, so check 3 can compare the
+        #: manifest's own claim against it (H0 §2b D5). Reset at the top of each
+        #: ``check()`` call.
+        self._last_corpus_scan: BenignScan | None = None
 
     # -- public API --------------------------------------------------------
 
     def check(self, result: BuildResult) -> QaReport:
-        """Run every check and return the report; ``ok`` gates publication."""
+        """Run every check and return the report; ``ok`` gates publication.
+
+        Order matters: the YARA member set is read **once**, and the corpus is
+        measured against that same set before check 3 compares the manifest's
+        claims. Reading the archive twice (or measuring the corpus from somewhere
+        else) is exactly how the builder and the gate came to disagree.
+        """
         failures: list[str] = []
         checks: dict[str, str] = {}
+        self._last_corpus_scan = None
 
         parts_ok, waf_lines = self._check_parts(result, failures, checks)
         self._check_waf(result, parts_ok, waf_lines, failures, checks)
-        self._check_yara(result, parts_ok, failures, checks)
+
+        members: tuple[tuple[str, bytes], ...] = ()
+        members_ok = False
+        if parts_ok:
+            part = result.manifest.parts.get("yara-rules")
+            if part is not None:
+                try:
+                    members = tuple(
+                        extract_yara_pack_members(Path(result.snapshot_dir), part)
+                    )
+                    members_ok = True
+                except (ValueError, OSError, tarfile.TarError) as exc:
+                    failures.append(f"{CHECK_YARA}: cannot read the shipped yara archive: {exc}")
 
         corpus = self._corpus_dir or resolve_benign_corpus(self._settings)
-        scan = self._check_corpus(result, corpus, parts_ok, failures, checks)
+        scan = self._check_corpus(
+            result, corpus, parts_ok and members_ok, failures, checks, members=members
+        )
+        self._last_corpus_scan = scan
+
+        self._check_yara(result, parts_ok, failures, checks, members=members)
 
         previous = self._resolve_previous(result)
         self._check_delta(result, previous, failures, checks)
@@ -649,63 +876,338 @@ class QaGate:
         parts_ok: bool,
         failures: list[str],
         checks: dict[str, str],
+        *,
+        members: tuple[tuple[str, bytes], ...] = (),
     ) -> None:
-        """Extract the shipped tar, compile it, and compare the skip ratio."""
+        """Compile the shipped member set and cross-check the manifest's claims."""
         problems: list[str] = []
         note = ""
 
         if not parts_ok:
             problems.append("skipped: part integrity failed, the archive is not trustworthy")
         else:
-            part = result.manifest.parts.get("yara-rules")
-            if part is None:  # pragma: no cover - required part, schema enforces it
-                problems.append("manifest has no 'yara-rules' part")
-            else:
-                with tempfile.TemporaryDirectory(prefix="pillar-qa-yara-") as tmp:
-                    try:
-                        extracted = extract_yara_pack(
-                            Path(result.snapshot_dir), part, Path(tmp)
-                        )
-                    except (ValueError, OSError, tarfile.TarError) as exc:
-                        problems.append(f"cannot read the shipped yara archive: {exc}")
-                        extracted = 0
-
-                    if not problems:
-                        engine = YaraEngine(Path(tmp))
-                        if not engine.available:
-                            # Fail closed: without yara-python nothing proves the
-                            # pack compiles, and "0 skipped" would be a fiction.
-                            problems.append(
-                                "yara-python is not installed, so the YARA pack "
-                                "cannot be compiled; install the 'pillar' extra "
-                                "(the gate will not report an unverified pack as passing)"
-                            )
-                        else:
-                            compiled = engine.rule_count
-                            skipped = engine.skipped_count
-                            total = compiled + skipped
-                            ratio = (skipped / total) if total else 0.0
-                            limit = self._settings.qa_max_skipped_rule_ratio
-                            if ratio > limit:
-                                problems.append(
-                                    f"{skipped}/{total} rule files were skipped "
-                                    f"({ratio:.0%}), limit is {limit:.0%}"
-                                )
-                            note = (
-                                f"{extracted} rule files in the archive, "
-                                f"{compiled} compiled, {skipped} skipped"
-                            )
-                            claimed = result.manifest.qa.get("rule_count")
-                            if isinstance(claimed, int) and not isinstance(claimed, bool):
-                                if claimed != compiled:
-                                    problems.append(
-                                        f"manifest qa block claims rule_count={claimed}, "
-                                        f"the shipped archive compiles {compiled}; "
-                                        "rules were lost between build and QA"
-                                    )
+            engine = self._check_yara_members(result, members, problems)
+            note = self._yara_note(members, engine)
 
         _record(checks, failed=problems, name=CHECK_YARA, note=note)
         failures.extend(f"{CHECK_YARA}: {problem}" for problem in problems)
+
+    def _check_yara_members(
+        self,
+        result: BuildResult,
+        members: tuple[tuple[str, bytes], ...],
+        problems: list[str],
+    ) -> MemberEngine:
+        """Compile the shipped member set and cross-check the manifest's claims.
+
+        Compilation is explicit and namespaced via
+        :class:`~pillar_hub.collect.rules.compile_check.MemberEngine`, never a
+        flat extraction fed to a directory-globbing engine: with a structured
+        (HC-2) pack the latter finds zero top-level ``.yar`` files and a full pack
+        measures as empty. That is the silent-zero path and this is the fix.
+
+        Checks performed here, in order:
+
+        * **D** — a structured pack must carry ``INDEX.json`` (HC-2 makes it part of
+          the layout).
+        * **step 5 gate 1** — every file the index names must exist in the archive
+          with a matching ``sha256``, and every rule member must be named by the
+          index. An index that describes a different rule set than the one shipped
+          is the same defect class as the manifest lying: the client trusts it.
+        * **step 5 gate 2** — every shipped file compiles.
+        * **step 5 gate 5** — no rule name is defined by more than one file, which
+          is what makes a client's cross-file bisect silently drop half the pack.
+        """
+        structured = any(name.startswith(YARA_PREFIX) for name, _data in members)
+        rule_members = [
+            name
+            for name, _data in members
+            if name.lower().endswith((".yar", ".yara"))
+        ]
+
+        # D — a structured pack must carry its index (HC-2 makes it part of the
+        # layout). Rules without one cannot be attributed, tiered or licensed.
+        if structured:
+            contents = dict(members)
+            raw_index = contents.get(YARA_PREFIX + YARA_INDEX_NAME)
+            if raw_index is None:
+                problems.append(
+                    "the shipped yara archive carries rule files but no "
+                    f"{YARA_PREFIX}{YARA_INDEX_NAME}; a structured bundle must ship "
+                    "its index (HC-2/HC-3)"
+                )
+            else:
+                self._check_index_matches_members(raw_index, members, problems)
+
+        engine = MemberEngine(
+            members=members, strip_prefix=YARA_PREFIX if structured else ""
+        )
+        if engine.unavailable:
+            # Fail closed: without yara-python nothing proves the pack compiles,
+            # and "0 skipped" would be a fiction.
+            problems.append(
+                "yara-python is not installed, so the YARA pack cannot be compiled "
+                "(the gate will not report an unverified pack as passing)"
+            )
+            return engine
+
+        compiled = engine.rule_count
+        skipped = engine.skipped_count
+        total = compiled + skipped
+        ratio = (skipped / total) if total else 0.0
+        limit = self._settings.qa_max_skipped_rule_ratio
+        if ratio > limit:
+            problems.append(
+                f"{skipped}/{total} rule files were skipped ({ratio:.0%}), "
+                f"limit is {limit:.0%}"
+            )
+
+        # C — hard fail when the pack has rules but nothing compiled. An empty
+        # pack legitimately compiles zero; a pack with rules that compiles zero
+        # is a bug in the pipeline, not a pass.
+        if rule_members and compiled == 0:
+            problems.append(
+                f"the shipped archive carries {len(rule_members)} rule files but not "
+                "one compiled; a pack that compiles nothing must never pass as measured"
+            )
+
+        # Step 5 gate 5 — duplicate rule names are REPORTED; only a real
+        # cross-namespace compile conflict fails (see the method's docstring).
+        duplicate_notes = self._check_duplicate_rule_names(result, members, problems)
+        if duplicate_notes:
+            for line in duplicate_notes[:MAX_REPORTED_PROBLEMS]:
+                log.warning("yara: duplicate rule name across namespaces: %s", line)
+
+        # D5 — compare EVERY self-reported qa value against this independent
+        # measurement. Comparing only rule_count is what let live v5 publish
+        # benign_malicious_verdicts: 3 while QA measured 0.
+        expected: dict[str, int] = {
+            "rule_count": compiled,
+            "skipped_count": skipped,
+        }
+        # The benign-corpus counters are comparable only when QA measured the same
+        # corpus the builder did. An explicit ``corpus_dir`` override (a test, or
+        # an operator pointing the gate at a different corpus) is a deliberate
+        # "measure something else", and the manifest legitimately describes the
+        # *configured* corpus -- so comparing them would be comparing two
+        # measurements of different inputs.
+        corpus_scan = self._last_corpus_scan
+        if corpus_scan is not None and self._corpus_dir is None:
+            expected["benign_corpus_files"] = corpus_scan.files
+            expected["benign_malicious_verdicts"] = corpus_scan.malicious_verdicts
+        for key, measured in expected.items():
+            claimed = result.manifest.qa.get(key)
+            if claimed is None:
+                continue
+            if isinstance(claimed, bool) or not isinstance(claimed, int):
+                problems.append(
+                    f"manifest qa block {key} is {claimed!r}, not an integer"
+                )
+                continue
+            if claimed != measured:
+                problems.append(
+                    f"manifest qa block claims {key}={claimed}, QA measures "
+                    f"{measured}; the signed bytes do not describe the shipped bundle"
+                )
+
+        # A published snapshot with a benign-corpus hit must be impossible.
+        claimed_hits = result.manifest.qa.get("benign_malicious_verdicts")
+        if isinstance(claimed_hits, int) and not isinstance(claimed_hits, bool):
+            if claimed_hits != 0:
+                problems.append(
+                    f"manifest qa block records benign_malicious_verdicts={claimed_hits}; "
+                    "a snapshot whose own rules condemn benign files must not be signed"
+                )
+        return engine
+
+    def _check_index_matches_members(
+        self,
+        raw_index: bytes,
+        members: tuple[tuple[str, bytes], ...],
+        problems: list[str],
+    ) -> dict[str, object]:
+        """Verify ``INDEX.json`` describes exactly the members that ship.
+
+        Step 5 gate 1. The client parses this index to attribute a rule to a
+        source, a tier and a licence, and it verifies each file's ``sha256`` as it
+        loads. An index that names a file the archive does not carry — or carries a
+        digest for different content — would make the client drop rules it should
+        have kept, or trust attribution for rules it never received.
+
+        Both directions are checked:
+
+        * every ``files[].path`` in the index exists and its digest matches;
+        * every rule member in the archive is named by the index (an unnamed rule
+          ships with no attribution).
+
+        Returns the parsed index (empty when unparseable) so later checks can use it.
+        """
+        try:
+            document = json.loads(raw_index.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            problems.append(f"{YARA_PREFIX}{YARA_INDEX_NAME} is not valid JSON: {exc}")
+            return {}
+        if not isinstance(document, dict):
+            problems.append(f"{YARA_PREFIX}{YARA_INDEX_NAME} is not a JSON object")
+            return {}
+        if document.get("index_schema") != 1:
+            problems.append(
+                f"{YARA_PREFIX}{YARA_INDEX_NAME} has index_schema "
+                f"{document.get('index_schema')!r}, expected 1"
+            )
+
+        raw_sources = document.get("sources")
+        if not isinstance(raw_sources, list) or not raw_sources:
+            problems.append(f"{YARA_PREFIX}{YARA_INDEX_NAME} declares no sources")
+            return document
+
+        contents = dict(members)
+        named: set[str] = set()
+        for entry in raw_sources:
+            if not isinstance(entry, dict):
+                problems.append(f"{YARA_PREFIX}{YARA_INDEX_NAME} has a non-object source")
+                continue
+            source_id = entry.get("id")
+            if not isinstance(source_id, str) or not source_id:
+                problems.append(f"{YARA_PREFIX}{YARA_INDEX_NAME} has a source with no id")
+                continue
+            tier = entry.get("tier")
+            if tier not in {"core", "extended"}:
+                problems.append(
+                    f"index source {source_id!r} has tier {tier!r}, expected core/extended"
+                )
+            files = entry.get("files")
+            if not isinstance(files, list):
+                problems.append(f"index source {source_id!r} has no files list")
+                continue
+            for item in files:
+                if not isinstance(item, dict):
+                    problems.append(f"index source {source_id!r} has a non-object file entry")
+                    continue
+                path = item.get("path")
+                digest = item.get("sha256")
+                if not isinstance(path, str) or not path:
+                    problems.append(f"index source {source_id!r} has a file with no path")
+                    continue
+                if not path.startswith(f"{source_id}/"):
+                    problems.append(
+                        f"index path {path!r} is not under its source id {source_id!r}"
+                    )
+                member = YARA_PREFIX + path
+                if member not in contents:
+                    problems.append(
+                        f"index names {path!r} but the archive does not carry it"
+                    )
+                    continue
+                named.add(member)
+                if not isinstance(digest, str) or len(digest) != 64:
+                    problems.append(f"index entry {path!r} has no 64-hex sha256")
+                    continue
+                actual = bundle.sha256_file_bytes(contents[member]) if hasattr(
+                    bundle, "sha256_file_bytes"
+                ) else hashlib.sha256(contents[member]).hexdigest()
+                if actual != digest:
+                    problems.append(
+                        f"index sha256 for {path!r} is {digest}, the shipped file is "
+                        f"{actual}; the index describes different content"
+                    )
+
+        # The other direction: a rule that ships without an index entry has no
+        # attribution, and the client would treat it as an unknown source.
+        for name, _data in members:
+            if not name.lower().endswith((".yar", ".yara")):
+                continue
+            if name not in named:
+                problems.append(
+                    f"the archive carries {name!r} but the index does not name it"
+                )
+
+        return document
+
+    def _check_duplicate_rule_names(
+        self,
+        result: BuildResult,
+        members: tuple[tuple[str, bytes], ...],
+        problems: list[str],
+    ) -> list[str]:
+        """Report duplicate rule names; fail only on a real compile conflict.
+
+        **Reported, not failed.** The spec is explicit: Langkah 2's
+        ``compile_check.py`` says *"Deteksi nama rule ganda lintas sumber dan
+        laporkan (jangan ubah isi rule)"* — detect and report — and Langkah 5 gate 5
+        fails only on a rule name that *causes a cross-namespace compile conflict*.
+
+        Two files in **different** namespaces may define the same rule name without
+        conflict: verified directly against ``yara.compile(filepaths=...)``, both
+        rules compile and each match carries its own namespace. That is exactly what
+        the per-source namespace (HC-5) exists to allow. This pack really does have
+        one such case — ``malicious_PHP_code_snippet1`` in two ``pressidium`` files —
+        and it is harmless.
+
+        What is genuinely broken, and *does* fail:
+
+        * two members resolving to the **same** client namespace (the extractor would
+          overlay one file on the other with no log line);
+        * a rule name duplicated **within one compile unit** (yara: "duplicated
+          identifier"), which the compile bisect already surfaces as a skipped file.
+
+        Returns the report lines, for the check note and the collect output.
+        """
+        reports: list[str] = []
+
+        # 1. Same client namespace = real conflict, hard failure.
+        engine = MemberEngine(members=members)
+        for namespace, first, second in engine.namespace_collisions:
+            problems.append(
+                f"two shipped files resolve to the same client namespace {namespace!r} "
+                f"({first!r} and {second!r}); the client's extractor would overlay one "
+                "on the other, so this is a real conflict, not a duplicate rule name"
+            )
+
+        # 2. Duplicate rule names across DIFFERENT namespaces: report only.
+        seen: dict[str, list[str]] = {}
+        for name, data in members:
+            if not name.lower().endswith((".yar", ".yara")):
+                continue
+            text = data.decode("utf-8", errors="replace")
+            for rule_name in rule_names(text):
+                seen.setdefault(rule_name, [])
+                if name not in seen[rule_name]:
+                    seen[rule_name].append(name)
+        for rule_name in sorted(seen):
+            where = seen[rule_name]
+            if len(where) > 1:
+                reports.append(
+                    f"rule {rule_name!r} is defined in {len(where)} files: "
+                    + ", ".join(where)
+                    + " (different namespaces, so each stays independently matchable)"
+                )
+            elif len(where) == 1 and _declares_rule_twice(members, where[0], rule_name):
+                problems.append(
+                    f"file {where[0]!r} declares rule {rule_name!r} more than once; "
+                    "yara rejects a duplicated identifier inside one compile unit"
+                )
+        return reports
+
+    def _yara_note(
+        self, members: tuple[tuple[str, bytes], ...], engine: MemberEngine | None = None
+    ) -> str:
+        """A short human-readable summary of the shipped pack for the CLI.
+
+        Names the measured numbers (members, rule files, layout and, when
+        available, how many compiled and were skipped): a check that reports
+        "pass" without saying what it measured is the kind of claim this repo
+        exists to avoid.
+        """
+        structured = any(name.startswith(YARA_PREFIX) for name, _data in members)
+        rules = sum(1 for name, _d in members if name.lower().endswith((".yar", ".yara")))
+        layout = "structured" if structured else "flat"
+        base = f"{len(members)} members ({rules} rule files, {layout} layout)"
+        if engine is None:
+            return base
+        return (
+            f"{base}, {engine.rule_count} compiled, {engine.skipped_count} skipped"
+        )
 
     # -- check 4: benign corpus -------------------------------------------
 
@@ -716,8 +1218,17 @@ class QaGate:
         parts_ok: bool,
         failures: list[str],
         checks: dict[str, str],
+        *,
+        members: tuple[tuple[str, bytes], ...] = (),
     ) -> BenignScan:
-        """Scan the benign corpus with the candidate rules; any hit fails."""
+        """Scan the benign corpus with the shipped rules; any hit fails.
+
+        The scan uses the **shipped member set** passed in by :meth:`check` (the
+        same bytes :meth:`_check_yara` compiles and the same bytes the builder
+        measured), not a re-extracted copy. Measuring a different rule set here is
+        precisely the divergence that let live v5 publish
+        ``benign_malicious_verdicts: 3`` (H0 §2b D5).
+        """
         problems: list[str] = []
         scan = BenignScan(files=0, malicious_verdicts=0, waf_hits=0, details=[])
 
@@ -729,37 +1240,34 @@ class QaGate:
                 "cannot run, and an unmeasured snapshot must not be signed"
             )
         else:
-            with tempfile.TemporaryDirectory(prefix="pillar-qa-yara-") as tmp:
-                rules_dir = Path(tmp)
-                try:
-                    part = result.manifest.parts.get("yara-rules")
-                    if part is not None:
-                        extract_yara_pack(Path(result.snapshot_dir), part, rules_dir)
-                except (ValueError, OSError, tarfile.TarError) as exc:
-                    problems.append(f"cannot read the shipped yara archive: {exc}")
-
-                if not problems:
-                    waf_pack = None
-                    try:
-                        waf_pack = RulePack.load(
-                            Path(result.snapshot_dir) / _part_file(result, "waf-rules")
-                        )
-                    except Exception:  # RulePackError; check 1 already failed it
-                        waf_pack = None
-                    scan = measure_benign_corpus(
-                        Path(corpus_dir), yara_rules_dir=rules_dir, waf_pack=waf_pack
-                    )
-                    if scan.files == 0:
-                        problems.append(
-                            f"benign corpus {corpus_dir} contains no scanable files; "
-                            "an empty corpus cannot prove anything"
-                        )
-                    if scan.malicious_verdicts:
-                        problems.append(
-                            f"{scan.malicious_verdicts} of {scan.files} benign corpus "
-                            "files reached a MALICIOUS verdict"
-                        )
-                        problems.extend(scan.details[:MAX_REPORTED_PROBLEMS])
+            # An empty pack is legitimate and is scanned anyway: ``MemberEngine``
+            # falls back to the same built-in PHP/webshell pack the client compiles
+            # when it has no external rules, so the measurement is real either way.
+            structured = any(name.startswith(YARA_PREFIX) for name, _data in members)
+            waf_pack = None
+            try:
+                waf_pack = RulePack.load(
+                    Path(result.snapshot_dir) / _part_file(result, "waf-rules")
+                )
+            except Exception:  # RulePackError; check 1 already failed it
+                waf_pack = None
+            scan = measure_benign_corpus_members(
+                Path(corpus_dir),
+                members=members,
+                strip_prefix=YARA_PREFIX if structured else "",
+                waf_pack=waf_pack,
+            )
+            if scan.files == 0:
+                problems.append(
+                    f"benign corpus {corpus_dir} contains no scanable files; "
+                    "an empty corpus cannot prove anything"
+                )
+            if scan.malicious_verdicts:
+                problems.append(
+                    f"{scan.malicious_verdicts} of {scan.files} benign corpus "
+                    "files reached a MALICIOUS verdict"
+                )
+                problems.extend(scan.details[:MAX_REPORTED_PROBLEMS])
 
         note = (
             f"{scan.files} files scanned, {scan.malicious_verdicts} malicious verdicts, "
@@ -793,6 +1301,18 @@ class QaGate:
         break the build, it silently ships a blocklist with a fraction of the
         hashes. Both ``items`` and ``size`` are compared; a part that vanished
         entirely counts as a full drop.
+
+        **One escape hatch, deliberately narrow** (H0 §2b D6): replacing the
+        upstream YARAify pack with a curated PHP/WordPress rule set is a large,
+        intended drop, and the spec asks for such a drop to be *explained* rather
+        than merely refused. ``qa_accept_rule_drop_reason`` does that, and it is
+        constrained on purpose:
+
+        * it exempts the ``yara-rules`` part **only** — every other part is still
+          held to the floor, so a truncated hash download is never forgiven;
+        * the reason must be non-empty;
+        * the reason is recorded in the signed ``qa`` block, so the exemption is
+          part of what the client trusts, not a log line someone can edit away.
         """
         problems: list[str] = []
         note = ""
@@ -800,9 +1320,27 @@ class QaGate:
             note = "no previous snapshot to compare against"
         else:
             limit = self._settings.qa_max_item_drop_ratio
+            reason = self._settings.qa_accept_rule_drop_reason.strip()
+            # Accumulated across parts, then folded into the note at the end: the
+            # old code overwrote the exemption note with a generic one, which
+            # would have made an accepted drop invisible in the CLI output.
+            accepted: list[str] = []
             for key, info in sorted(result.manifest.parts.items()):
                 old = previous.parts.get(key)
                 if old is None:
+                    continue
+                # A part is exempt only when a reason was supplied AND that part is
+                # ``yara-rules`` AND it actually breaches the floor. Exempting
+                # unconditionally would let a truncated yara part pass silently.
+                breaches = any(
+                    old_value > 0 and (old_value - new_value) / old_value > limit
+                    for new_value, old_value in (
+                        (info.items, old.items),
+                        (info.size, old.size),
+                    )
+                )
+                if key == "yara-rules" and reason and breaches:
+                    accepted.append(f"{key}: {reason}")
                     continue
                 for field_name, new_value, old_value in (
                     ("items", info.items, old.items),
@@ -824,6 +1362,8 @@ class QaGate:
                         "optional parts must not vanish silently"
                     )
             note = f"compared against version {previous.version}"
+            if accepted:
+                note += "; accepted drop with a stated reason: " + "; ".join(accepted)
 
         _record(checks, failed=problems, name=CHECK_DELTA, note=note)
         failures.extend(f"{CHECK_DELTA}: {problem}" for problem in problems)
@@ -903,6 +1443,23 @@ def _part_file(result: BuildResult, key: str) -> str:
         "yara-rules": "yara-rules.tar.zst",
         "ml-supervised": "ml-supervised.json",
     }.get(key, key)
+
+
+def _declares_rule_twice(
+    members: tuple[tuple[str, bytes], ...], name: str, rule_name: str
+) -> bool:
+    """Whether one file declares ``rule_name`` more than once.
+
+    ``Members``/index are not convenience here: the caller already established that
+    only one file defines this name, so a second declaration inside it is the one
+    case yara itself rejects ("duplicated identifier").
+    """
+    for member, data in members:
+        if member != name:
+            continue
+        text = data.decode("utf-8", errors="replace")
+        return rule_names(text).count(rule_name) > 1
+    return False
 
 
 def _record(

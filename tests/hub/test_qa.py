@@ -413,7 +413,7 @@ class TestYaraPack:
         )
         report = QaGate(settings).check(tampered)
         assert report.ok is False
-        assert any("flat basename" in failure for failure in report.failures)
+        assert any("flat basename" in failure or "empty, '.' or '..'" in failure for failure in report.failures)
 
     def test_absolute_member_is_caught(self, tmp_path: Path):
         settings = _settings(tmp_path)

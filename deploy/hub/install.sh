@@ -415,7 +415,8 @@ else
 fi
 
 say "installing systemd units"
-for unit in pillar-hub-collect.service pillar-hub-collect.timer; do
+for unit in pillar-hub-collect.service pillar-hub-collect.timer \
+            pillar-hub-rules.service pillar-hub-rules.timer; do
     if [ -f "$SCRIPT_DIR/$unit" ]; then
         run install -m 0644 -o root -g root "$SCRIPT_DIR/$unit" "$SYSTEMD_DIR/$unit"
     else
@@ -482,6 +483,29 @@ if [ "$HAVE_SYSTEMD" -eq 1 ]; then
         warn "first collection pass failed (see: journalctl -u pillar-hub-collect)"
     fi
     start_unit pillar-hub-collect.timer
+    # The rule collector is a SEPARATE, daily timer -- it is never part of
+    # `pillar-hub collect`'s default pass, because every source is pinned to a commit
+    # SHA and the content cannot change without a human editing sources.toml.
+    #
+    # It is enabled here anyway: a hub whose first `build` has no curated rules tree
+    # ships an empty YARA part, which is a silently worse bundle than one with the
+    # curated pack. Set PILLAR_HUB_INSTALL_RULES_TIMER=0 to skip it and drive the
+    # collector by hand or from your own automation.
+    if [ "${PILLAR_HUB_INSTALL_RULES_TIMER:-1}" != "0" ]; then
+        say "seeding the curated rule tree"
+        if [ "$DRY_RUN" -eq 1 ]; then
+            printf '  [dry-run] systemctl start pillar-hub-rules.service\n'
+        elif systemctl start pillar-hub-rules.service >/dev/null 2>&1; then
+            ok "first rule collection pass completed"
+        else
+            warn "first rule pass failed (see: journalctl -u pillar-hub-rules)"
+            warn "the first build will then use the legacy flat rules directory, if any"
+        fi
+        start_unit pillar-hub-rules.timer
+    else
+        printf '  PILLAR_HUB_INSTALL_RULES_TIMER=0: rules timer skipped\n'
+        printf '  enable it later with: systemctl enable --now pillar-hub-rules.timer\n'
+    fi
     if [ -n "$failed_units" ]; then
         warn "these units did not start:$failed_units"
         warn "the install itself succeeded; inspect each with: systemctl status <unit>"

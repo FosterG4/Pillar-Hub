@@ -573,31 +573,86 @@ class TestBuildContent:
         cache.close()
 
     def test_ioc_part_excludes_hash_itypes(self, tmp_path: Path):
+        """The IOC stream never carries hash rows, whatever the allow-list says."""
         builder, cache = _builder(tmp_path, waf_source=write_rule_pack(tmp_path / "w.json"))
         cache.upsert_many(
             [Indicator(value=sha256_hex("h"), itype="sha256", source="malwarebazaar")]
         )
         cache.upsert_many(
-            [Indicator(value="x.example", itype="domain", source="otx", source_ref="p1")]
+            [Indicator(value="https://x.example/p.php", itype="url", source="otx", source_ref="p1")]
         )
         result = builder.build(version=1)
         lines = _decompress(_part_bytes(result, "iocs")).decode().splitlines()
         assert len(lines) == 1
         assert json.loads(lines[0]) == {
-            "v": "x.example",
-            "t": "domain",
+            "v": "https://x.example/p.php",
+            "t": "url",
             "s": "otx",
             "r": "p1",
         }
         cache.close()
 
+    def test_ioc_part_narrows_to_configured_types_by_default(self, tmp_path: Path):
+        """``ipv4``/``domain``/``hostname`` are dropped by default (audit §4.2).
+
+        The client has no matcher for them, so they were pure payload. This is a
+        deliberate default change, and it is configurable, not hardcoded.
+        """
+        settings = HubSettings(
+            state_dir=tmp_path / "state",
+            build_root=tmp_path / "builds",
+            waf_rules_source=write_rule_pack(tmp_path / "w.json"),
+            qa_benign_corpus_dir=tmp_path / "corpus",
+        )
+        (tmp_path / "corpus").mkdir(exist_ok=True)
+        cache = IntelCache(tmp_path / "state" / "hub.db")
+        cache.upsert_many(
+            [Indicator(value="1.2.3.4", itype="ipv4", source="otx")]
+            + [Indicator(value="d.example", itype="domain", source="otx")]
+            + [Indicator(value="h.example", itype="hostname", source="otx")]
+            + [Indicator(value="https://u.example/x.php", itype="url", source="urlhaus")]
+        )
+        result = Builder(settings, cache).build(version=1)
+        records = [
+            json.loads(line)
+            for line in _decompress(_part_bytes(result, "iocs")).decode().splitlines()
+        ]
+        assert [record["t"] for record in records] == ["url"]
+        assert result.manifest.parts["iocs"].items == 1
+        cache.close()
+
+    def test_ioc_types_setting_is_the_escape_hatch(self, tmp_path: Path):
+        """An operator can restore the old behaviour with one setting."""
+        settings = HubSettings(
+            state_dir=tmp_path / "state",
+            build_root=tmp_path / "builds",
+            waf_rules_source=write_rule_pack(tmp_path / "w.json"),
+            qa_benign_corpus_dir=tmp_path / "corpus",
+            ioc_types="url,domain",
+        )
+        (tmp_path / "corpus").mkdir(exist_ok=True)
+        cache = IntelCache(tmp_path / "state" / "hub.db")
+        cache.upsert_many(
+            [Indicator(value="1.2.3.4", itype="ipv4", source="otx")]
+            + [Indicator(value="d.example", itype="domain", source="otx")]
+            + [Indicator(value="https://u.example/x.php", itype="url", source="urlhaus")]
+        )
+        result = Builder(settings, cache).build(version=1)
+        records = [
+            json.loads(line)
+            for line in _decompress(_part_bytes(result, "iocs")).decode().splitlines()
+        ]
+        assert sorted(record["t"] for record in records) == ["domain", "url"]
+        assert result.manifest.parts["iocs"].items == 2
+        cache.close()
+
     def test_ioc_provenance_is_preserved_per_source(self, tmp_path: Path):
         builder, cache = _builder(tmp_path, waf_source=write_rule_pack(tmp_path / "w.json"))
         cache.upsert_many(
-            [Indicator(value=f"d{i}.example", itype="domain", source="otx") for i in range(2)]
+            [Indicator(value=f"https://u{i}.example/a.php", itype="url", source="otx") for i in range(2)]
         )
         cache.upsert_many(
-            [Indicator(value=f"e{i}.example", itype="domain", source="urlhaus") for i in range(3)]
+            [Indicator(value=f"https://v{i}.example/b.php", itype="url", source="urlhaus") for i in range(3)]
         )
         result = builder.build(version=1)
         records = [

@@ -67,7 +67,15 @@ def cache(tmp_path: Path) -> IntelCache:
 
 @pytest.fixture
 def settings(tmp_path: Path) -> HubSettings:
-    """Hub settings wired to temp dirs, with no credentials and no network use."""
+    """Hub settings wired to temp dirs, with no credentials and no network use.
+
+    ``yaraify_enabled`` is set explicitly here. The upstream YARAify pack is **off
+    by default** now (``docs/collector-audit.md`` §4.1), but the tests in this
+    module are about collector behaviour -- feed gating, the shared rate limiter,
+    failure containment, log redaction -- and several of them need a fourth feed
+    that exists without a credential. ``test_yaraify_is_off_by_default`` is the
+    one test that pins the default, and it builds its own settings.
+    """
     state_dir = tmp_path / "state"
     state_dir.mkdir()
     return HubSettings(
@@ -76,6 +84,7 @@ def settings(tmp_path: Path) -> HubSettings:
         collect_interval_seconds=60,
         upstream_min_gap_seconds=2.0,
         log_level="DEBUG",
+        yaraify_enabled=True,
     )
 
 
@@ -117,15 +126,43 @@ def _collector(
 def test_missing_keys_disable_only_the_keyed_feeds(
     settings: HubSettings, cache: IntelCache
 ) -> None:
-    """No credentials: the keyless YARAify feed must still be constructed."""
+    """No credentials: the keyless YARAify feed must still be constructible."""
+    # YARAify is now OFF by default (docs/collector-audit.md §4.1: it was 61.4 %
+    # of the published snapshot and Windows-PE oriented). Opt in explicitly here,
+    # because what this test protects is that a KEYLESS feed survives when no
+    # credential is configured -- not the default itself.
+    settings = settings.model_copy(update={"yaraify_enabled": True})
     collector = _collector(settings, cache, _mock_client(lambda request: httpx.Response(200)))
 
     assert collector.mb is None
     assert collector.otx is None
     assert collector.urlhaus is None
     assert collector.mb_batches is None
-    # YARAify needs no key, so it is enabled by default and must survive.
     assert collector.yaraify is not None
+
+
+def test_yaraify_is_off_by_default(tmp_path: Path, cache: IntelCache) -> None:
+    """The upstream YARAify pack does not ship in the default build.
+
+    Rationale and numbers: ``docs/collector-audit.md`` §4.1 — it was 61.4 % of the
+    live snapshot and it is Windows-PE oriented. The escape hatch is the setting,
+    so an operator can opt back in without a code change. This test builds its own
+    settings because the module fixture opts in explicitly.
+    """
+    state_dir = tmp_path / "default-state"
+    state_dir.mkdir()
+    fresh = HubSettings(state_dir=state_dir, web_root=tmp_path / "default-web")
+    assert fresh.yaraify_enabled is False
+
+    collector = _collector(fresh, cache, _mock_client(lambda request: httpx.Response(200)))
+    assert collector.yaraify is None
+    assert "yaraify_rules" not in [name for name, _ in collector._jobs()]
+
+    opted_in = fresh.model_copy(update={"yaraify_enabled": True})
+    assert (
+        _collector(opted_in, cache, _mock_client(lambda r: httpx.Response(200))).yaraify
+        is not None
+    )
 
 
 def test_keys_enable_their_feeds(

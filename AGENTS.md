@@ -27,16 +27,17 @@ Read first:
 
 ```powershell
 cd D:\project\Pillar-hub
-.\.venv\Scripts\python.exe -m pytest -o addopts= tests/hub     # 299 passed, 1 skipped
+.\.venv\Scripts\python.exe -m pytest -o addopts= tests/hub     # 438 passed, 1 skipped
 .\.venv\Scripts\python.exe -m ruff check .                     # clean
-.\.venv\Scripts\python.exe -m mypy pillar_common pillar_hub     # clean, 32 files
+.\.venv\Scripts\python.exe -m mypy pillar_common pillar_hub     # clean, 40 files
 ```
 
 **"Done" means pasted command output**, not a claim. `addopts = "-q"` is set in `pyproject.toml`, so pass
 `-o addopts=` when you need the summary line.
 
-Current state: **299 tests** (8 test files, 1 skipped on Windows) across **12 hub modules** plus the
-**19-module vendored layer**, ruff clean, mypy clean over 32 checked files.
+Current state: **438 tests** (11 test files, 1 skipped on Windows) across **12 hub modules** plus the
+`pillar_hub/collect/` rule collector and the **19-module vendored layer**, ruff clean, mypy clean over 40
+checked files.
 
 ## The dependency on Pillar: there is none, by design
 
@@ -53,7 +54,7 @@ must not grow one.
 
 ```powershell
 .\.venv\Scripts\python.exe -c "import importlib.util; print(importlib.util.find_spec('pillar'))"   # -> None
-.\.venv\Scripts\python.exe -m pytest -o addopts= tests/hub                                          # -> 299 passed, 1 skipped
+.\.venv\Scripts\python.exe -m pytest -o addopts= tests/hub                                          # -> 438 passed, 1 skipped
 ```
 
 Three real failures led here, each invisible on Windows:
@@ -83,6 +84,7 @@ change is a deliberate data release, not something that silently follows another
 | `pillar_hub/qa.py` | Six-check gate; **nothing is signed or published unless it passes** |
 | `pillar_hub/rules_convert.py` | One WAF JSON source → JSON **and** the C extension line format, with `equivalence_report` proving they agree |
 | `pillar_hub/collector.py` | Runs the **vendored** feed clients into a hub-local `IntelCache` |
+| `pillar_hub/collect/rules/` | Pinned public YARA sources -> the structured HC-2 rules tree the builder ships |
 | `pillar_hub/publisher.py` | Verifies the signature itself, installs atomically, moves the channel pointer **last** |
 | `pillar_hub/cache_prune.py` | Hub-local removal API (stopgap until the cache grows a delete API upstream) |
 | `pillar_hub/cli.py` | `collect\|build\|qa\|sign\|verify\|publish\|rollback\|prune\|status\|keygen\|version` |
@@ -192,6 +194,22 @@ Let's Encrypt issues **IP address certificates** (generally available since 2026
 `webroot` + `--ip-address`; there is no web-server installer support yet, so a `--deploy-hook` must reload
 nginx from `live/<IP>/fullchain.pem`. `install.sh` deliberately does not manage certificates.
 
+### Two collectors, two timers — do not merge them
+
+| Unit | Command | Cadence | Why |
+|---|---|---|---|
+| `pillar-hub-collect.{service,timer}` | `collect --once` | 5 min | the feeds change continuously; each client still honours its own min-interval |
+| `pillar-hub-rules.{service,timer}` | `collect --only rules` | daily | **every rule source is pinned to a commit SHA**, so the content cannot change until a human edits `sources.toml`; a frequent tick would re-download ~8 MB to produce byte-identical output |
+
+`collect --only rules` is **never** part of the default `collect` pass. The rule tree it writes
+(`<STATE_DIR>/rules/{INDEX.json,NOTICE.txt,<source_id>/…}`) is the byte source for `yara-rules.tar.zst`.
+`install.sh` seeds that tree and enables the daily timer; `PILLAR_HUB_INSTALL_RULES_TIMER=0` skips it.
+
+**Snapshot artifacts carry a content-type contract:** the tar's `INDEX.json` must describe exactly the rule
+files beside it. The denylist runs at build time, *after* the collector wrote the index, so the builder prunes
+denied entries out of the shipped index — a stale entry would make the client reject the whole pack, because
+it verifies every index path and digest.
+
 ## The standing rule: every change updates this file
 
 **Any change to code, packaging, tests or docs updates `AGENTS.md` in the same commit.** Specifically:
@@ -219,11 +237,18 @@ Recorded, not hidden. Also in [`docs/security-model.md`](docs/security-model.md)
   PCRE2 coverage stays in the Pillar repo's `phpt` suite. This is stated in the module docstring and asserted
   by a test — do not quietly upgrade the claim.
 - **Upstream YARA false positives are mitigated, not solved.** The corpus gate *detects* them and
-  `pillar_hub/data/yara-rule-denylist.json` now *excludes* the offending upstream rules, each with the evidence
-  that condemned it. That denylist is maintained by hand: a newly-broad upstream rule will keep a snapshot
-  unpublishable until someone reviews it and either denies it or fixes the gate. Report bad rules upstream.
+  `pillar_hub/data/yara-rule-denylist.json` *excludes* the offending upstream rules, each with the evidence that
+  condemned it (rule name, condition shape, measured hit count, named corpus files). That denylist is maintained
+  by hand: a newly-broad upstream rule will keep a snapshot unpublishable until someone reviews it and either
+  denies it or fixes the gate. Report bad rules upstream. **Ten `pressidium` entries were added on 2026-11-29**
+  — four rule definitions plus the six files that `include` them, because YARA `include` copies the included
+  rules into the including file's compilation unit. Removing only the definitions leaves the same detections
+  firing under the wrappers' namespaces.
   The remaining options if this becomes a treadmill: raise the bar for YARA strong evidence (changes client
   verdict semantics) or a two-tier corpus gate (hard-fail on hub rules, warn on upstream ones).
+- **`php-malware-finder` ships no rules.** Its only file matching `data/*.yar` is `data/php.yar`, which needs
+  `include "whitelist.yar"`; the whitelists are excluded because they are include dependencies, not standalone
+  rules (H0 C6). It is rejected with the compiler's own error. The repository is also archived upstream.
 - **The vendored layer must be refreshed deliberately.** Pillar is being reworked, so the vendored copies in
   `pillar_hub/_vendor/` will drift (see its README). The hub still builds the *same bundle format*, which is
   the contract that matters; but a security fix in an upstream client must be re-applied here by hand.

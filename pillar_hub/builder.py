@@ -35,7 +35,6 @@ import os
 import re
 import sqlite3
 import tarfile
-import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -48,7 +47,6 @@ from pillar_common import bundle
 from pillar_common.bundle import BuildResult, PartInfo
 from pillar_hub import __version__ as HUB_VERSION
 from pillar_hub._vendor.intel.cache import IntelCache
-from pillar_hub._vendor.scanner.yara_engine import YaraEngine
 from pillar_hub._vendor.waf.rules import RulePack, RulePackError, WafRule
 from pillar_hub._vendor.waf.supervised import FORMAT_VERSION as MODEL_FORMAT_VERSION
 from pillar_hub._vendor.waf.supervised import (
@@ -56,9 +54,11 @@ from pillar_hub._vendor.waf.supervised import (
     SupervisedModel,
     build_seed_model,
 )
+from pillar_hub.collect.rules.compile_check import MemberEngine
+from pillar_hub.collect.rules.normalize import validate_relative_path
 from pillar_hub.qa import (
     BenignScan,
-    measure_benign_corpus,
+    measure_benign_corpus_members,
     resolve_benign_corpus,
 )
 from pillar_hub.rules_convert import (
@@ -99,6 +99,21 @@ PART_FILES: Final[Mapping[str, str]] = {
 #: Suffixes the client's ``YaraEngine`` globs, so the tar must carry both even
 #: though CONTRACT §1.2 calls it "a flat tar of ``.yar`` files".
 YARA_SUFFIXES: Final = frozenset({".yar", ".yara"})
+
+#: Cap on rule files in one YARA part. Mirrors the client's extractor cap
+#: (``YaraifyClient.MAX_RULES`` is 20,000) so the builder cannot create an archive
+#: the client would refuse. A pack over this is a collection bug, not a big pack.
+MAX_YARA_FILES: Final = 20_000
+
+#: Cap on the UNCOMPRESSED size of the YARA part. Mirrors the client's
+#: ``MAX_UNCOMPRESSED_BYTES`` (256 MB) for the same reason: a bundle the client
+#: rejects must never be built, signed or published.
+MAX_YARA_BYTES: Final = 256 * 1024 * 1024
+
+#: Cap on any single rule file. Real rules are tens of KB; a multi-megabyte one is
+#: a mis-fetched HTML error page or a hostile archive, and either way it must not
+#: ship. Also catches a source that starts returning a binary blob as ``.yar``.
+MAX_YARA_FILE_BYTES: Final = 8 * 1024 * 1024
 
 #: Rule files that ship with the package.
 DATA_DIR: Final = Path(__file__).resolve().parent / "data"
@@ -165,8 +180,10 @@ def pack_hash_block(values: Iterable[str], itype: str) -> bytes:
     return b"".join(sorted(digests))
 
 
-def indicator_rows(cache: IntelCache) -> list[tuple[str, str, str, str | None]]:
-    """Read every non-hash indicator, sorted for a byte-stable IOC stream.
+def indicator_rows(
+    cache: IntelCache, *, allowed_types: Sequence[str] | None = None
+) -> list[tuple[str, str, str, str | None]]:
+    """Read non-hash indicators, sorted for a byte-stable IOC stream.
 
     ``IntelCache`` exposes no reader for indicators other than
     :meth:`IntelCache.hash_values`, so this goes through the connection the
@@ -176,17 +193,33 @@ def indicator_rows(cache: IntelCache) -> list[tuple[str, str, str, str | None]]:
 
     Sorting by ``(itype, value, source, ref)`` also makes the stream stable when
     the cache inserts rows in a different order on two machines.
+
+    Args:
+        cache: The hub cache.
+        allowed_types: When given, only these non-hash ``itype`` values are read.
+            The client's only matcher consumes hashes, so carrying
+            ``ipv4``/``domain``/``hostname`` is payload with no consumer; the
+            default (``None``) keeps the historical "every non-hash type" behaviour
+            for callers that want it. See ``docs/collector-audit.md``.
     """
+    params: list[object] = list(HASH_TYPES)
+    sql = (
+        "SELECT value, itype, source, source_ref FROM indicators "
+        "WHERE itype NOT IN (?, ?, ?)"
+    )
+    if allowed_types is not None:
+        wanted = list(dict.fromkeys(allowed_types))
+        if not wanted:
+            # An explicit empty allow-list means "hash indicators only": there is
+            # nothing for the IOC part to carry, and shipping nothing is correct.
+            return []
+        placeholders = ",".join("?" * len(wanted))
+        sql += f" AND itype IN ({placeholders})"
+        params.extend(wanted)
+    sql += " ORDER BY itype, value, source, source_ref"
+
     try:
-        cursor = cache._conn.execute(  # noqa: SLF001 - see docstring
-            """
-            SELECT value, itype, source, source_ref
-              FROM indicators
-             WHERE itype NOT IN (?, ?, ?)
-             ORDER BY itype, value, source, source_ref
-            """,
-            tuple(HASH_TYPES),
-        )
+        cursor = cache._conn.execute(sql, tuple(params))  # noqa: SLF001 - see docstring
         rows = cursor.fetchall()
     except sqlite3.Error as exc:  # pragma: no cover - schema is owned by Pillar
         raise BuilderError(f"cannot read indicators from the hub cache: {exc}") from exc
@@ -205,6 +238,8 @@ def indicator_rows(cache: IntelCache) -> list[tuple[str, str, str, str | None]]:
 
 def ioc_lines(
     rows: Sequence[tuple[str, str, str, str | None]],
+    *,
+    allowed_types: Sequence[str] | None = None,
 ) -> tuple[bytes, int]:
     """Serialize indicators as the ``{"v","t","s","r"}`` JSONL part.
 
@@ -212,9 +247,15 @@ def ioc_lines(
     gets ``""`` so the line keeps a fixed shape the client can parse without
     null handling. The stream is newline-terminated per record and its key order
     is canonical, so the part is byte-identical across builds of the same cache.
+
+    ``allowed_types`` narrows the stream by ``itype`` here as well, so a caller
+    that already filtered the rows and one that did not cannot disagree.
     """
+    permitted = None if allowed_types is None else set(allowed_types)
     chunks: list[str] = []
     for value, itype, source, source_ref in rows:
+        if permitted is not None and itype not in permitted:
+            continue
         record = {
             "v": value,
             "t": itype,
@@ -292,6 +333,11 @@ def yara_members(
     ``denied`` maps a rule file name to the reason it must not ship; see
     :func:`load_rule_denylist`. Denied rules are skipped and logged, so a
     denylist entry that matches nothing is visible in the build output.
+
+    This is the **legacy** path, used when the hub has no structured rules tree
+    (an existing deployment with the flat YARAify directory). It is unchanged on
+    purpose: a hub with 2,020 YARAify files and no ``INDEX.json`` must keep
+    building byte-identically.
     """
     rules_dir = Path(rules_dir)
     if not rules_dir.is_dir():
@@ -309,8 +355,8 @@ def yara_members(
         name = path.name
         if not name or name in {".", ".."} or "/" in name or "\\" in name:
             continue
-        if name in denylist:
-            log.warning("yara: denied upstream rule %s (%s)", name, denylist[name])
+        if denied_reason(name, denylist) is not None:
+            log.warning("yara: denied upstream rule %s (%s)", name, denied_reason(name, denylist))
             continue
         if name in chosen:
             log.warning("yara: duplicate rule name %s, keeping the first", name)
@@ -322,16 +368,269 @@ def yara_members(
     return sorted(chosen.items())
 
 
-def build_yara_tar(
+#: Prefix every member of a structured (HC-2) bundle carries.
+YARA_PREFIX: Final = "yara-rules/"
+
+#: Member names inside that prefix that are metadata, not rules (HC-2/HC-3).
+YARA_INDEX_NAME: Final = "INDEX.json"
+YARA_NOTICE_NAME: Final = "NOTICE.txt"
+
+#: The metadata files a structured bundle must ship.
+YARA_METADATA_NAMES: Final = frozenset({YARA_INDEX_NAME, YARA_NOTICE_NAME})
+
+
+def denied_reason(name: str, denylist: Mapping[str, str]) -> str | None:
+    """Look a member up in the denylist, accepting both accepted spellings.
+
+    The three live denylist entries are YARAify **file names**, and the legacy
+    layout matched on the basename. Under the structured layout the same rule is
+    called ``<source_id>/<basename>``, so matching only one of the two forms
+    would silently disable the denylist exactly when it starts to matter (H0 §2b
+    D7). Both are checked:
+
+    * the basename (``MULTI_Malware_RemcosRAT_ForgeAuto_4785f0c3.yar``), so the
+      existing entries and the evidence recorded against them stay valid;
+    * the ``<source_id>/<basename>`` path, so a new entry can target one source's
+      copy of a rule without denying another source's.
+    """
+    if not denylist:
+        return None
+    direct = denylist.get(name)
+    if direct is not None:
+        return direct
+    basename = name.rsplit("/", 1)[-1]
+    direct = denylist.get(basename)
+    if direct is not None:
+        return direct
+    return None
+
+
+def _prune_index(raw_index: bytes, shipped_paths: Sequence[str]) -> bytes:
+    """Rewrite ``INDEX.json`` so it names only the files that actually ship.
+
+    The denylist runs at build time, after the collector wrote the index. A rule
+    removed here would still be *named* in the shipped index, and the client
+    verifies every index entry against the files it extracted — so one denied rule
+    would make the client reject the entire pack. Pruning keeps the index honest.
+
+    Only whole entries are removed; a source left with no files is dropped (an
+    empty ``files`` list would claim the source is part of the bundle). Everything
+    else — ``index_schema``, ``generated_at``, each source's pin, licence and
+    tier — is preserved untouched, and the output is canonical JSON so the archive
+    stays deterministic.
+
+    Args:
+        raw_index: The collector's ``INDEX.json`` bytes.
+        shipped_paths: Tree-relative paths of the rule files in the archive.
+
+    Returns:
+        The pruned index bytes.
+
+    Raises:
+        BuilderError: the index cannot be parsed, or pruning would leave it empty.
+    """
+    try:
+        document = json.loads(raw_index.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BuilderError(f"rules index is not valid JSON: {exc}") from exc
+    if not isinstance(document, dict):
+        raise BuilderError("rules index is not a JSON object")
+
+    shipped = set(shipped_paths)
+    removed: list[str] = []
+    kept_sources: list[dict[str, object]] = []
+    raw_sources = document.get("sources")
+    for entry in raw_sources if isinstance(raw_sources, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        files = entry.get("files")
+        if not isinstance(files, list):
+            continue
+        surviving = [
+            item
+            for item in files
+            if isinstance(item, dict) and str(item.get("path")) in shipped
+        ]
+        for item in files:
+            if isinstance(item, dict) and str(item.get("path")) not in shipped:
+                removed.append(str(item.get("path")))
+        if not surviving:
+            continue
+        kept_sources.append({**entry, "files": surviving})
+
+    if removed:
+        log.info(
+            "yara: pruned %d denied/missing rule(s) from the shipped INDEX.json: %s",
+            len(removed),
+            ", ".join(sorted(removed)),
+        )
+    if not kept_sources:
+        raise BuilderError(
+            "every rule in the rules index was denied or missing; the bundle would "
+            "carry an index naming no file, which a client cannot use"
+        )
+
+    document["sources"] = sorted(kept_sources, key=lambda item: str(item.get("id")))
+    return json.dumps(
+        document, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+
+
+def structured_yara_members(
+    rules_dir: Path, *, denied: Mapping[str, str] | None = None
+) -> list[tuple[str, bytes]]:
+    """Collect the structured (HC-2) bundle members as ``(member name, content)``.
+
+    The on-disk tree is the byte source for the archive: ``INDEX.json`` and
+    ``NOTICE.txt`` are read from the same directory the rules are read from, so
+    the metadata a client sees can never describe a different rule set than the
+    one shipped beside it.
+
+    Member names are ``yara-rules/<source_id>/<path>`` and
+    ``yara-rules/INDEX.json`` / ``yara-rules/NOTICE.txt`` — exactly HC-2, nothing
+    else. A directory in the tree is never a member (only the files under it), and
+    a path that fails validation is refused rather than shipped.
+
+    Raises:
+        BuilderError: the tree contains a path the archive must never carry.
+    """
+    rules_dir = Path(rules_dir)
+    denylist = dict(denied or {})
+    members: dict[str, bytes] = {}
+    #: Tree-relative paths of the rule files actually taken.
+    shipped_paths: list[str] = []
+
+    for name in sorted(YARA_METADATA_NAMES):
+        source = rules_dir / name
+        try:
+            if not source.is_file() or source.is_symlink():
+                continue
+            members[YARA_PREFIX + name] = source.read_bytes()
+        except OSError as exc:  # pragma: no cover - racing delete
+            raise BuilderError(f"cannot read rules metadata {source}: {exc}") from exc
+
+    kept_files = 0
+    for path in sorted(rules_dir.rglob("*")):
+        try:
+            if not path.is_file() or path.is_symlink():
+                continue
+        except OSError:  # pragma: no cover - racing delete
+            continue
+        if path.suffix.lower() not in YARA_SUFFIXES:
+            continue
+        relative = path.relative_to(rules_dir).as_posix()
+        try:
+            relative = validate_relative_path(relative)
+        except Exception as exc:
+            raise BuilderError(
+                f"rules tree contains an unsafe path {relative!r}: {exc}"
+            ) from exc
+        reason = denied_reason(relative, denylist)
+        if reason is not None:
+            log.warning("yara: denied upstream rule %s (%s)", relative, reason)
+            continue
+        member = YARA_PREFIX + relative
+        try:
+            members[member] = path.read_bytes()
+        except OSError as exc:  # pragma: no cover - racing delete
+            log.warning("yara: cannot read %s (%s), skipped", path, exc)
+            continue
+        kept_files += 1
+        shipped_paths.append(relative)
+
+    if kept_files and YARA_PREFIX + YARA_INDEX_NAME in members:
+        # The index must describe exactly what ships. The denylist runs *after* the
+        # collector wrote the index, so a denied rule would otherwise remain named
+        # in INDEX.json while being absent from the archive — and the client
+        # verifies the index's paths and digests, so it would reject the whole pack.
+        # Pruning here keeps one member set describing itself truthfully.
+        members[YARA_PREFIX + YARA_INDEX_NAME] = _prune_index(
+            members[YARA_PREFIX + YARA_INDEX_NAME], shipped_paths
+        )
+    if kept_files and YARA_PREFIX + YARA_INDEX_NAME not in members:
+        # QA fails a structured pack without an index (HC-2 makes it part of the
+        # layout). The builder refuses to *create* one: it does not invent
+        # provenance for rules it did not collect.
+        raise BuilderError(
+            "the rules tree has rule files but no INDEX.json; a structured bundle "
+            "must carry its index (run 'collect --only rules' to regenerate it)"
+        )
+
+    return sorted(members.items())
+
+
+def build_structured_yara_tar(
     rules_dir: Path, *, denied: Mapping[str, str] | None = None
 ) -> tuple[bytes, int]:
-    """Build the flat, deterministic YARA tar and return ``(bytes, files)``.
+    """Build the structured HC-2 tar; returns ``(bytes, rule file count)``.
 
-    Every member is a regular file with ``mtime=0``, ``uid``/``gid`` 0 and empty
-    owner names: a real timestamp or owner would make the part depend on when
-    and as whom the hub ran, which is exactly the non-determinism §8 bans.
+    The count is **rule files**, not members: ``INDEX.json``/``NOTICE.txt`` are
+    metadata and counting them as rules would corrupt the manifest's ``items``
+    and every ratio computed from it.
+
+    Raises:
+        BuilderError: the pack exceeds a cap the client's extractor enforces.
     """
-    members = yara_members(rules_dir, denied=denied)
+    members = structured_yara_members(rules_dir, denied=denied)
+    _validate_member_sizes(members)
+    rule_files = sum(
+        1
+        for name, _data in members
+        if name.lower().endswith((".yar", ".yara"))
+    )
+    return _deterministic_tar(members), rule_files
+
+
+def _check_yara_limits(rule_files: int, total_bytes: int, *, cap_files: int, cap_bytes: int) -> None:
+    """Refuse a YARA pack that exceeds the caps the *client* will enforce.
+
+    The builder must never create an archive the client's extractor would reject
+    (§11, and the client's own ``MAX_RULES``/``MAX_UNCOMPRESSED_BYTES``). Failing
+    here — before signing and publishing — turns a client-side rejection into a
+    build-time error with a clear message.
+    """
+    if rule_files > cap_files:
+        raise BuilderError(
+            f"yara pack has {rule_files} rule files, over the {cap_files} cap the "
+            "client's extractor enforces; refusing to build an archive it would reject"
+        )
+    if total_bytes > cap_bytes:
+        raise BuilderError(
+            f"yara pack is {total_bytes} bytes uncompressed, over the {cap_bytes} "
+            "cap the client's extractor enforces; refusing to build an archive it "
+            "would reject (check for a mis-fetched binary or a hostile source)"
+        )
+
+
+def _validate_member_sizes(members: list[tuple[str, bytes]]) -> None:
+    """Run the per-file and whole-pack caps over a member set.
+
+    Raises:
+        BuilderError: a file or the pack is over its cap.
+    """
+    total = 0
+    rule_files = 0
+    for name, data in members:
+        if len(data) > MAX_YARA_FILE_BYTES:
+            raise BuilderError(
+                f"yara rule file {name!r} is {len(data)} bytes, over the "
+                f"{MAX_YARA_FILE_BYTES} per-file cap; a rule that large is a "
+                "mis-fetched page or a hostile archive, and must not ship"
+            )
+        total += len(data)
+        if name.lower().endswith((".yar", ".yara")):
+            rule_files += 1
+    _check_yara_limits(rule_files, total, cap_files=MAX_YARA_FILES, cap_bytes=MAX_YARA_BYTES)
+
+
+def _deterministic_tar(members: list[tuple[str, bytes]]) -> bytes:
+    """Tar ``(name, content)`` pairs deterministically.
+
+    Every member is a regular file with ``mtime=0``, ``mode 0644``, ``uid``/``gid``
+    0 and empty owner names: a real timestamp or owner would make the part depend
+    on when and as whom the hub ran, which is exactly the non-determinism §8 bans.
+    Member order is the caller's (sorted) order.
+    """
     buffer = io.BytesIO()
     # PAX carries long names deterministically; USTAR would raise on them.
     with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as archive:
@@ -346,30 +645,65 @@ def build_yara_tar(
             info.gname = ""
             info.type = tarfile.REGTYPE
             archive.addfile(info, io.BytesIO(data))
-    return buffer.getvalue(), len(members)
+    return buffer.getvalue()
 
 
-def _compile_members(tar_payload: bytes) -> YaraEngine:
-    """Compile the exact members that will ship, into a throwaway directory.
+def build_yara_tar(
+    rules_dir: Path, *, denied: Mapping[str, str] | None = None
+) -> tuple[bytes, int]:
+    """Build the flat, deterministic YARA tar and return ``(bytes, files)``.
 
-    The manifest records ``rule_count``/``skipped_count`` for the pack a client
-    will actually load, so the measurement has to run against the filtered set --
-    compiling the raw rules directory would count denied rules as shipped.
+    Legacy layout: flat member names, used when the hub has no structured tree.
+
+    Raises:
+        BuilderError: the pack exceeds a cap the client's extractor enforces.
     """
-    with tempfile.TemporaryDirectory(prefix="pillar-yara-build-") as tmp:
-        root = Path(tmp)
-        with tarfile.open(fileobj=io.BytesIO(tar_payload), mode="r") as archive:
-            for member in archive.getmembers():
-                if not member.isfile():
-                    continue
-                name = Path(member.name).name
-                if not name or "/" in name or "\\" in name or name in {".", ".."}:
-                    continue
-                handle = archive.extractfile(member)
-                if handle is None:
-                    continue
-                (root / name).write_bytes(handle.read())
-        return YaraEngine(root)
+    members = yara_members(rules_dir, denied=denied)
+    _validate_member_sizes(members)
+    return _deterministic_tar(members), len(members)
+
+
+def read_tar_members(tar_payload: bytes) -> list[tuple[str, bytes]]:
+    """Read ``(name, content)`` for every regular file in a tar payload."""
+    members: list[tuple[str, bytes]] = []
+    with tarfile.open(fileobj=io.BytesIO(tar_payload), mode="r") as archive:
+        for member in archive.getmembers():
+            if not member.isfile():
+                continue
+            handle = archive.extractfile(member)
+            if handle is None:  # pragma: no cover - isfile() implies a payload
+                continue
+            members.append((member.name, handle.read()))
+    return members
+
+
+def is_structured_members(members: Sequence[tuple[str, bytes]]) -> bool:
+    """Whether a member set uses the structured HC-2 layout."""
+    return any(name.startswith(YARA_PREFIX) for name, _data in members)
+
+
+def _compile_members(tar_payload: bytes) -> MemberEngine:
+    """Compile the exact members that ship, with namespaces, from archive bytes.
+
+    This is the single place the builder learns what it is about to ship. The
+    archive is read back (rather than re-reading the source directory) so the
+    measurement is of the **filtered member set**: denied rules are already gone,
+    and nothing outside the tar can be counted.
+
+    Compilation is explicit and namespaced -- :class:`MemberEngine` compiles each
+    member under its ``yara-rules/``-relative name. The previous implementation
+    extracted the tar into a *flat* temp directory and handed it to
+    ``YaraEngine``, which globs only the top level: with a structured layout that
+    silently found **zero** rules and recorded ``rule_count=0`` on a pack full of
+    them. That is the "an unmeasured snapshot must not be signed" failure, and
+    compiling the members directly is the fix.
+
+    Metadata members (``INDEX.json``/``NOTICE.txt``) are carried through to the
+    engine but never compiled as rules.
+    """
+    members = read_tar_members(tar_payload)
+    strip = YARA_PREFIX if is_structured_members(members) else ""
+    return MemberEngine(members=tuple(members), strip_prefix=strip)
 
 
 def _meta_int(meta: Mapping[str, object], key: str) -> int:
@@ -769,23 +1103,33 @@ class Builder:
                 _Part(key=f"hashes.{itype}", payload=_compress(payload), items=items)
             )
 
-        # 2. IOC stream with original provenance.
-        ioc_payload, ioc_items = ioc_lines(indicator_rows(self._cache))
+        # 2. IOC stream with original provenance, narrowed to the configured
+        #    non-hash types (default: url). The client's only matcher consumes
+        #    hashes; the other indicator classes were pure payload.
+        ioc_payload, ioc_items = ioc_lines(
+            indicator_rows(self._cache), allowed_types=self._settings.resolved_ioc_types
+        )
         parts.append(_Part(key="iocs", payload=_compress(ioc_payload), items=ioc_items))
 
-        # 3. YARA rules, flat and deterministic.
+        # 3. YARA rules, deterministic.
         #
         # The denylist is applied HERE, in the builder, so the denied rules never
         # enter the archive. That is the whole point: a broad upstream rule that
         # matches benign pages would otherwise ship to every client and quarantine
         # customer files, because a YARA match is strong evidence on its own.
         #
-        # The engine that measures the pack is then built from the SAME filtered
-        # members (not from the raw rules directory), so the QA count and the
-        # shipped archive can never disagree.
-        yara_dir = self._settings.resolved_yara_rules_dir
+        # Two layouts are supported, and the choice is data-driven:
+        #   * structured (HC-2) when the rules tree carries an INDEX.json;
+        #   * legacy flat, otherwise -- an existing deployment with the flat
+        #     YARAify directory keeps building byte-identically.
+        #
+        # Whatever the layout, ONE member set is produced here and used for the
+        # archive, the manifest's qa block and (independently re-derived) QA. The
+        # previous code measured the benign corpus against the RAW directory while
+        # shipping the filtered one, so the manifest could publish a hit count for
+        # rules the hub never shipped -- live v5 did exactly that (H0 §2b D5).
         denied = load_rule_denylist(self._settings.yara_rule_denylist)
-        tar_payload, yara_files = build_yara_tar(yara_dir, denied=denied)
+        yara_dir, tar_payload, yara_files, structured = self._yara_part(denied)
         parts.append(
             _Part(key="yara-rules", payload=_compress(tar_payload), items=yara_files)
         )
@@ -818,8 +1162,33 @@ class Builder:
         model_bytes, model_items = supervised_model_bytes(self._settings.ml_model_source)
         parts.append(_Part(key="ml-supervised", payload=model_bytes, items=model_items))
 
-        qa_block = self._qa_block(yara_dir, yara_engine, pack)
+        qa_block = self._qa_block(yara_engine, pack, tar_payload, structured=structured)
         return parts, qa_block
+
+    def _yara_part(
+        self, denied: Mapping[str, str]
+    ) -> tuple[Path, bytes, int, bool]:
+        """Build the YARA part, choosing the structured layout when it is available.
+
+        Returns:
+            ``(rules_dir, tar_bytes, rule_file_count, structured)``.
+
+        The structured tree (``settings.resolved_rules_dir``) is used when it
+        carries an ``INDEX.json``. Otherwise the legacy flat YARAify directory is
+        used unchanged, so an existing deployment keeps building.
+        """
+        structured_dir = Path(self._settings.resolved_rules_dir)
+        if (structured_dir / YARA_INDEX_NAME).is_file():
+            tar_payload, rule_files = build_structured_yara_tar(
+                structured_dir, denied=denied
+            )
+            log.info("yara: shipping the structured rules tree from %s", structured_dir)
+            return structured_dir, tar_payload, rule_files, True
+
+        legacy_dir = Path(self._settings.resolved_yara_rules_dir)
+        tar_payload, rule_files = build_yara_tar(legacy_dir, denied=denied)
+        log.info("yara: shipping the legacy flat rules directory from %s", legacy_dir)
+        return legacy_dir, tar_payload, rule_files, False
 
     def _waf_pack(self) -> tuple[dict[str, object], RulePack]:
         source = self._settings.waf_rules_source
@@ -837,34 +1206,63 @@ class Builder:
             raise BuilderError(f"WAF rule source {source} is not representable: {exc}") from exc
 
     def _qa_block(
-        self, yara_dir: Path, yara_engine: YaraEngine, pack: RulePack
+        self,
+        yara_engine: MemberEngine,
+        pack: RulePack,
+        tar_payload: bytes,
+        *,
+        structured: bool,
     ) -> dict[str, object]:
         """Measure what the manifest's ``qa`` block records (CONTRACT §1.3).
 
+        **The measurement runs against the shipped member set**, never against the
+        rules directory. That distinction is the whole of H0 §2b D5: the live v5
+        manifest recorded ``benign_malicious_verdicts: 3`` because this function
+        scanned the raw source directory (denylisted rules included) while QA
+        scanned the shipped archive, and the two numbers were never compared. A
+        published snapshot claiming hits it does not have is as bad as one hiding
+        hits it does: either way the signed bytes are not a description of the
+        bundle.
+
+        The members are read back out of ``tar_payload`` -- the exact bytes that
+        become the part -- so the corpus scan, ``rule_count`` and the archive
+        cannot describe different rule sets.
+
         ``benign_corpus_files`` is the number of corpus files scanned and
-        ``benign_malicious_verdicts`` how many of them the candidate rules call
-        MALICIOUS. A missing corpus is recorded as zero files: the *builder*
-        must not fail on a deployment that has no Pillar checkout, but the QA
-        gate refuses a snapshot with an unmeasured corpus (fail closed at the
-        gate, which is where the decision belongs).
+        ``benign_malicious_verdicts`` how many of them the shipped rules call
+        MALICIOUS. A missing corpus is recorded as zero files: the *builder* must
+        not fail on a deployment with no corpus, but the QA gate refuses a
+        snapshot with an unmeasured corpus (fail closed at the gate, which is
+        where the decision belongs).
         """
         corpus_dir = self._settings.qa_benign_corpus_dir
         if corpus_dir is None:
             corpus_dir = resolve_benign_corpus(self._settings)
         if corpus_dir is not None:
-            scan = measure_benign_corpus(
-                Path(corpus_dir), yara_rules_dir=yara_dir, waf_pack=pack
+            scan = measure_benign_corpus_members(
+                Path(corpus_dir),
+                members=tuple(read_tar_members(tar_payload)),
+                strip_prefix=YARA_PREFIX if structured else "",
+                waf_pack=pack,
             )
         else:
             log.warning("no benign corpus configured; QA will refuse this snapshot")
             scan = BenignScan(files=0, malicious_verdicts=0, waf_hits=0, details=[])
-        return {
+
+        block: dict[str, object] = {
             "benign_corpus_files": scan.files,
             "benign_malicious_verdicts": scan.malicious_verdicts,
             "builder_version": HUB_VERSION,
             "rule_count": yara_engine.rule_count,
             "skipped_count": yara_engine.skipped_count,
         }
+        # The explained-drop reason is part of the signed bytes, so a client (or an
+        # auditor) can see why the rule count fell instead of having to trust a log
+        # line (H0 §2b D6).
+        reason = self._settings.qa_accept_rule_drop_reason.strip()
+        if reason:
+            block["accepted_rule_drop_reason"] = reason
+        return block
 
 
 def _remove_tree(path: Path) -> None:

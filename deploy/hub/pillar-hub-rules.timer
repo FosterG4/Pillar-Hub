@@ -1,0 +1,31 @@
+[Unit]
+Description=Pillar hub YARA rule collection cadence
+Documentation=https://github.com/FosterG4/Pillar-Hub
+# Opt-in. The feed timer (pillar-hub-collect.timer) is the one every hub needs; this
+# one exists because the curated rule pack is a *release*, not a feed.
+
+[Timer]
+# First pass shortly after boot, then daily.
+#
+# DAILY, not five minutes, and the reason is in the pinning: every source in
+# sources.toml references a fixed 40-hex commit SHA. The content cannot change until
+# a human edits that file. A frequent tick would re-download ~8 MB and re-compile every
+# candidate file to produce byte-identical output -- the collector is deterministic, so
+# an unchanged pin means an unchanged tree.
+#
+# Run it *after* editing sources.toml and deploying:
+#   systemctl start pillar-hub-rules.service
+OnBootSec=10min
+OnUnitActiveSec=1d
+# Spread hubs so a shared upstream (github.com, codeload) is not hit at the top of the
+# hour by everyone at once.
+RandomizedDelaySec=30min
+AccuracySec=1h
+# Persistent=true is the useful setting here: if the host was down at the scheduled
+# time, the pass runs once on the next boot, so a freshly rebuilt server still gets a
+# rules tree without anyone remembering. It is safe because the pass is idempotent.
+Persistent=true
+Unit=pillar-hub-rules.service
+
+[Install]
+WantedBy=timers.target

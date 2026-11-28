@@ -61,7 +61,41 @@ old one.
 
 The private key is **not** in this file. It never is.
 
-Every setting, with defaults, is in section 9 of
+### Rule collection (`collect --only rules`)
+
+The hub ships a **curated** YARA pack built from pinned public repositories, not the
+upstream YARAify dump. `pillar-hub collect --only rules` fetches each source declared
+in [`pillar_hub/collect/rules/sources.toml`](../pillar_hub/collect/rules/sources.toml)
+at its pinned commit, filters it, compiles every file on its own, and writes the
+structured tree the builder ships:
+
+```
+<STATE_DIR>/rules/INDEX.json
+<STATE_DIR>/rules/NOTICE.txt
+<STATE_DIR>/rules/<source_id>/<original relative path>.yar
+```
+
+That tree is the byte source for `yara-rules.tar.zst`, so the metadata a client
+receives always describes the exact rules shipped beside it. The upstream YARAify
+pack is **off by default** (`PILLAR_HUB_YARAIFY_ENABLED=false`): it was 61.4 % of the
+published bundle, it is Windows-PE oriented, and its broad rules are a proven
+false-positive source. See [`collector-audit.md`](collector-audit.md) for the numbers
+and [`handoff-rules-v1.md`](handoff-rules-v1.md) for the HC-2/HC-3 layout.
+
+Relevant settings:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `PILLAR_HUB_YARAIFY_ENABLED` | `false` | Ship the upstream YARAify pack too. The corpus gate and the denylist still apply to it. |
+| `PILLAR_HUB_RULES_DIR` | `<STATE_DIR>/rules` | The structured rule tree. When it holds `INDEX.json` the builder ships it and ignores the legacy flat YARAify directory. |
+| `PILLAR_HUB_IOC_TYPES` | `url` | Non-hash indicator types allowed into the `iocs` part. The client's only matcher consumes hashes; `url,domain,hostname,ipv4` restores the old behaviour. |
+| `PILLAR_HUB_QA_ACCEPT_RULE_DROP_REASON` | *(empty)* | A stated reason that exempts **only** the `yara-rules` part from the item-drop floor. Recorded in the manifest's signed `qa` block. Empty means the drop is refused. |
+
+**Changing a pin is a deliberate act.** Edit `sources.toml` with the new 40-hex commit
+SHA and re-run the collector. A branch, a tag or an abbreviated SHA is rejected — a
+moving ref is the supply-hole that pinning exists to close.
+
+Every other setting, with defaults, is in section 9 of
 [`CONTRACT.md`](CONTRACT.md#9-pillar_hubsettingspy-and-pillar_hubloggingpy--parent-owned).
 
 ---

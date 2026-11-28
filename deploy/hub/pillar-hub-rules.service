@@ -1,0 +1,78 @@
+[Unit]
+Description=Pillar hub YARA rule collection (single pass)
+Documentation=https://github.com/FosterG4/Pillar-Hub
+After=network-online.target
+Wants=network-online.target
+# Separate from pillar-hub-collect.service on purpose.
+#
+# The feed collector runs every five minutes because URLhaus and YARAify regenerate
+# on that cadence. The *rule pack* is a different animal: every source in
+# sources.toml is pinned to a fixed commit SHA, so the content cannot change until a
+# human edits that file and deploys. A five-minute rule pass would re-download and
+# re-compile ~8 MB to produce byte-identical output.
+#
+# So: opt-in, daily, and never part of `pillar-hub collect`'s default pass.
+
+[Service]
+Type=oneshot
+# Same unprivileged account and unit tree as the feed collector: the hub is its own
+# server and is not part of pillar.target (that target belongs to the cPanel agent).
+User=pillar-hub
+Group=pillar-hub
+EnvironmentFile=-/etc/pillar-hub/hub.env
+# PILLAR_HUB_STATE_DIR / PILLAR_HUB_RULES_DIR come from the env file. The working
+# directory is the documented one for manual runs (settings autoload .env from the
+# CWD, so running from / as the service user fails with a permission error).
+WorkingDirectory=/var/lib/pillar-hub
+ExecStart=/opt/pillar-hub/venv/bin/pillar-hub collect --only rules
+
+# Four sources totalling ~8 MB, plus compiling every candidate file on its own.
+# Measured locally: ~5 s warm, well under a minute cold. Five minutes is generous
+# and still fails fast if an upstream hangs.
+TimeoutStartSec=300
+
+# --- Hardening ---
+# Deliberately the same posture as pillar-hub-collect.service. Compared with it this
+# unit needs *less*: it writes only the rules tree under the state dir, never the
+# web root and never the cache database.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RemoveIPC=yes
+# The rule collector writes exactly one tree, under the state dir:
+#   /var/lib/pillar-hub/rules/INDEX.json
+#   /var/lib/pillar-hub/rules/NOTICE.txt
+#   /var/lib/pillar-hub/rules/<source_id>/...
+# It also keeps verified source archives under the state dir's cache. If an operator
+# moves PILLAR_HUB_RULES_DIR outside the state dir, add that path here or the unit
+# fails with a read-only filesystem error -- that is intentional, not a bug.
+ReadWritePaths=/var/lib/pillar-hub
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# MemoryDenyWriteExecute is deliberately NOT set: CPython 3.12 fails to start threads
+# under it ("can't start new thread"), which breaks the httpx client. Same finding as
+# the feed unit; do not reintroduce without re-testing under this unit tree.
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# The largest source archive is tens of MB and is read into memory before the
+# hostile-archive checks run, so keep headroom but bound a runaway parse.
+MemoryMax=1G
+CPUQuota=80%
+TimeoutStopSec=60
+
+[Install]
+# Started by pillar-hub-rules.timer. Enabling the timer is the only step needed:
+#   systemctl enable --now pillar-hub-rules.timer
+WantedBy=multi-user.target

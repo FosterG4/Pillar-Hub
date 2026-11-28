@@ -47,10 +47,23 @@ class HubSettings(BaseSettings):
     upstream_min_gap_seconds: float = Field(default=2.0, ge=0.0)
     malwarebazaar_auth_key: SecretStr = SecretStr("")
     otx_api_key: SecretStr = SecretStr("")
-    yaraify_enabled: bool = True
+    #: The upstream YARAify pack. Defaults to **off**: on live data it was 61.4 %
+    #: of the published snapshot and it is Windows-PE oriented, while the hub
+    #: ships to PHP/WordPress hosting servers. See ``docs/collector-audit.md``.
+    #: Set ``PILLAR_HUB_YARAIFY_ENABLED=1`` to opt back in.
+    yaraify_enabled: bool = False
     urlhaus_enabled: bool = True
     mb_batches_enabled: bool = False
     mb_batches_kind: Literal["hourly", "daily"] = "hourly"
+    #: Non-hash indicator types that reach the ``iocs`` part. The client's only
+    #: matcher consumes hashes; ``url`` is kept because it is the one non-hash
+    #: class that describes the web, and dropping the rest cuts dead payload.
+    #: Comma-separated in the environment, e.g. ``PILLAR_HUB_IOC_TYPES=url``.
+    ioc_types: str = "url"
+    #: Where the structured rule tree lives (HC-2 layout: ``INDEX.json``,
+    #: ``NOTICE.txt`` and ``<source_id>/<path>.yar``). When ``INDEX.json`` exists
+    #: here the builder ships this tree instead of the legacy YARAify directory.
+    rules_dir: Path | None = None
 
     # Per-feed cadences. These are the hub's own knobs now that the feed clients
     # are vendored: the hub is the ONLY puller, so it must respect each upstream
@@ -72,6 +85,21 @@ class HubSettings(BaseSettings):
     yara_rule_denylist: Path | None = None
     qa_max_skipped_rule_ratio: float = Field(default=0.10, ge=0.0, le=1.0)
     qa_max_item_drop_ratio: float = Field(default=0.25, ge=0.0, le=1.0)
+    #: An explicit, human-supplied reason that lets the ``yara-rules`` part fall
+    #: below the item-drop floor described by :attr:`qa_max_item_drop_ratio`.
+    #:
+    #: Replacing the 2,020-file YARAify pack with a few hundred curated
+    #: PHP/WordPress rules is a deliberate ~85 % drop, and the spec (Step 5 gate 4)
+    #: asks for such a drop to be *explained*, not silently allowed. The escape
+    #: hatch is deliberately narrow:
+    #:
+    #: * it exempts **only** the ``yara-rules`` part, never any other;
+    #: * it requires a non-empty reason;
+    #: * the reason is recorded in the manifest's signed ``qa`` block, so a client
+    #:   can see *why* the rule count fell.
+    #:
+    #: Empty (the default) means no exemption: the gate refuses the drop.
+    qa_accept_rule_drop_reason: str = ""
     waf_rules_source: Path | None = None
     ml_model_source: Path | None = None
 
@@ -95,6 +123,31 @@ class HubSettings(BaseSettings):
     @property
     def resolved_build_root(self) -> Path:
         return self.build_root or (self.state_dir / "builds")
+
+    @property
+    def resolved_rules_dir(self) -> Path:
+        """The structured rule tree the collector writes and the builder ships.
+
+        This is the HC-2 layout (``INDEX.json`` + ``NOTICE.txt`` +
+        ``<source_id>/<path>.yar``). It is separate from
+        :attr:`resolved_yara_rules_dir`, which stays the legacy flat YARAify
+        directory so an existing deployment keeps building unchanged.
+        """
+        return self.rules_dir or (self.state_dir / "rules")
+
+    @property
+    def resolved_ioc_types(self) -> tuple[str, ...]:
+        """The non-hash indicator types the ``iocs`` part is allowed to carry.
+
+        Parsed from :attr:`ioc_types`; blank values and duplicates are dropped, so
+        ``"url, url"`` and ``"url"`` mean the same thing.
+        """
+        seen: list[str] = []
+        for chunk in self.ioc_types.split(","):
+            name = chunk.strip().lower()
+            if name and name not in seen:
+                seen.append(name)
+        return tuple(seen)
 
     @property
     def resolved_waf_rules_source(self) -> Path:

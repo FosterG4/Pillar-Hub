@@ -107,6 +107,34 @@ See [`docs/CONTRACT.md`](docs/CONTRACT.md) §1 for the frozen schema. In short:
 
 Yesterday's snapshot stays on disk, so one command rolls a channel back.
 
+### The YARA part is a per-source pack, not a flat tar
+
+`yara-rules.tar.zst` is the one part whose *internal* layout changed in this phase
+(the manifest schema did not — it is frozen). It carries the `yara-rules/` prefix:
+
+```
+yara-rules/INDEX.json     sources, pins, licences, per-file sha256, rule counts, tiers
+yara-rules/NOTICE.txt     attribution
+yara-rules/<source_id>/<original relative path>.yar
+```
+
+Why: a flat tar of 2,020 files could not say **where** a rule came from, so a match
+could not be attributed to a source, a tier or a licence, and two sources shipping
+the same basename silently overwrote each other. With per-source subfolders the client
+namespaces each file `<source_id>/<basename>`, which is what carries `rule_source`,
+`rule_tier` and `rule_license` into a finding.
+
+The rules are collected from four pinned public repositories —
+`Neo23x0/signature-base`, `jvoisin/php-malware-finder`,
+`pressidium/pressidium-yara-rules` and YARA Forge — each pinned to a full commit SHA.
+They are PHP/WordPress webshell and obfuscation rules, which is what actually executes
+on a cPanel web root.
+
+**The upstream YARAify pack no longer ships by default.** It was 61.4 % of the live
+snapshot, it targets Windows-PE malware, and six of its broad rules condemned 35 of the
+42 benign corpus files. `PILLAR_HUB_YARAIFY_ENABLED=true` brings it back. Numbers and
+reasoning: [`docs/collector-audit.md`](docs/collector-audit.md).
+
 ## Security model
 
 The hub is a supply-chain point, so the controls are not optional:
@@ -120,6 +148,8 @@ The hub is a supply-chain point, so the controls are not optional:
 | Malformed or hostile archives | size/count caps, path flattening, no symlinks, no `..` |
 | A bad but correctly signed bundle (human error) | QA gate, `canary` channel first, one-command rollback |
 | MITM | HTTPS **and** signature; TLS alone is not enough |
+| **A compromised or malicious rule source** | all rules pinned to a **full commit SHA** (a branch or tag is rejected); nothing from a source is executed or imported; hostile archives refused; per-file `sha256` in `INDEX.json`; per-source compile isolation; unprivileged hardened unit |
+| **A broad upstream rule quarantines benign files** | benign-corpus gate refuses the publish; a condemned rule is denylisted *with the evidence recorded*, and a snapshot recording a corpus hit is refused outright even if it is otherwise valid |
 | A poisoned hash causing mass quarantine | **Not implemented yet** — no hash allowlist on the client and no safe-hash list in the builder. Tracked in `AGENTS.md` › Known gaps. Until it exists, a hash match alone can quarantine a benign file, mitigated only by trusting the upstream feeds. |
 
 ## Legal
@@ -129,6 +159,14 @@ in `PILLAR-HUB-AGENTS.md` §7 — abuse.ch fair-use and redistribution terms, OT
 and YARAify terms, and the "no AI training on abuse.ch data" clause. Until then,
 run the hub only for infrastructure you operate. See
 [`docs/security-model.md`](docs/security-model.md).
+
+**The YARA rule licences are not resolved.** The curated pack mixes DRL-1.1
+(attribution mandatory), LGPL-3.0, GPL-3.0 and per-rule YARA Forge licences into an
+Apache-2.0 project. Attribution ships inside the bundle (`yara-rules/NOTICE.txt`,
+plus per-source licence strings in `yara-rules/INDEX.json`), but whether a copyleft
+rule pack may be redistributed inside an Apache-2.0 bundle has **not** been decided
+by a human. Status: *menunggu tinjauan manusia*. Do not describe the licence
+position as settled. Details: [`docs/handoff-rules-v1.md`](docs/handoff-rules-v1.md) §7.
 
 ## Development
 
