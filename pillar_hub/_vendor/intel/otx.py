@@ -43,6 +43,10 @@ PULSE_PAGES = 5
 #: flapping upstream should cost a bounded number of timeouts, not a whole pass.
 MAX_CONSECUTIVE_PULSE_FAILURES = 5
 
+#: Hard cap on indicator pages per pulse. ``next`` is server-supplied, so this
+#: bounds the loop even if upstream returns a next link forever.
+PULSE_INDICATOR_PAGES = 20
+
 _HASH_TYPES = {
     "FileHash-SHA256": "sha256",
     "FileHash-SHA1": "sha1",
@@ -97,6 +101,7 @@ class OtxClient:
             resp = self._http.get(
                 f"{BASE}/pulses/subscribed",
                 params={"limit": PULSES_PER_PAGE, "page": page},
+                timeout=PULSE_TIMEOUT_SECONDS,
             )
             resp.raise_for_status()
             results = resp.json().get("results", [])
@@ -137,8 +142,20 @@ class OtxClient:
     def _sync_pulse_indicators(self, pulse_id: str) -> int:
         indicators: list[Indicator] = []
         url = f"{BASE}/pulses/{pulse_id}/indicators"
-        while url:
-            resp = self._http.get(url, params={"limit": 100})
+        pages = 0
+        # Bounded as well as timeouts: `next` comes from the server, so an
+        # upstream that kept returning a next link would otherwise loop forever
+        # regardless of how short each request's timeout is.
+        while url and pages < PULSE_INDICATOR_PAGES:
+            pages += 1
+            # The timeout is passed per request, not left to the client.
+            #
+            # The collector injects its own shared client with
+            # HTTP_TIMEOUT_SECONDS = 180, so a timeout configured on a
+            # self-built client is silently discarded -- the first fix for the
+            # flapping-OTX hang did exactly that and changed nothing. Passing it
+            # here makes the bound hold regardless of which client is injected.
+            resp = self._http.get(url, params={"limit": 100}, timeout=PULSE_TIMEOUT_SECONDS)
             resp.raise_for_status()
             data = resp.json()
             for item in data.get("results", []):

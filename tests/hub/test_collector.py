@@ -906,3 +906,39 @@ def test_otx_uses_a_short_pulse_timeout() -> None:
 
     worst_case = PULSE_PAGES * PULSES_PER_PAGE * PULSE_TIMEOUT_SECONDS
     assert worst_case < 1800, f"worst-case OTX pass is {worst_case}s"
+
+
+def test_otx_passes_its_own_timeout_even_with_an_injected_client(
+    cache: IntelCache,
+) -> None:
+    """The OTX timeout must be applied per request, not on a self-built client.
+
+    This is the bug that survived the first fix. The collector injects one shared
+    client built with HTTP_TIMEOUT_SECONDS = 180, so a timeout set on the client
+    OTX would otherwise create itself is never used -- the invariant only holds if
+    every call passes ``timeout=`` explicitly.
+    """
+    from pillar_hub._vendor.intel.otx import PULSE_TIMEOUT_SECONDS, OtxClient
+
+    seen: list[float | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        # httpx exposes the resolved timeout extension on the request.
+        timeout = request.extensions.get("timeout")
+        seen.append(timeout.get("read") if isinstance(timeout, dict) else None)
+        if "/pulses/subscribed" in str(request.url):
+            return httpx.Response(200, json={"results": [{"id": "p1"}]})
+        return httpx.Response(200, json={"results": [], "next": None})
+
+    # Deliberately a client with a LONG timeout, like the collector's.
+    injected = httpx.Client(
+        transport=httpx.MockTransport(handler), timeout=180.0, trust_env=False
+    )
+    client = OtxClient("test-token-not-a-real-credential-0000", cache, injected)
+    client.sync_subscribed_pulses(min_interval=0)
+
+    assert seen, "no requests were made"
+    assert all(t is not None for t in seen), f"missing per-request timeout: {seen}"
+    assert all(t <= PULSE_TIMEOUT_SECONDS for t in seen), (
+        f"requests inherited the injected client's timeout instead of OTX's: {seen}"
+    )
