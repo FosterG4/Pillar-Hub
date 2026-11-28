@@ -238,6 +238,27 @@ run chown -R "$SVC_USER:$SVC_GROUP" "$WEB_ROOT"
 run chmod 0755 "$WEB_ROOT"
 # nginx only ever reads the web root; it must not be able to write it.
 run chmod 0755 "$WEB_ROOT/snapshots" "$WEB_ROOT/channels"
+
+# SELinux: files created under /var/www inherit var_t, and an unprivileged nginx
+# worker is then denied even with correct Unix permissions -- it answers 404.
+# Found on the first real AlmaLinux deployment, where publish had succeeded and
+# nothing was servable. The label is a persistent fcontext rule, so it survives
+# restorecon and a package-level relabel.
+if command -v semanage >/dev/null 2>&1; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '  [dry-run] semanage fcontext -a -t httpd_sys_content_t "%s(/.*)?"\n' "$WEB_ROOT"
+    else
+        semanage fcontext -a -t httpd_sys_content_t "$WEB_ROOT(/.*)?" 2>/dev/null ||
+            semanage fcontext -m -t httpd_sys_content_t "$WEB_ROOT(/.*)?" 2>/dev/null ||
+            warn "could not set the SELinux fcontext for $WEB_ROOT"
+        if command -v restorecon >/dev/null 2>&1; then
+            restorecon -R "$WEB_ROOT" >/dev/null 2>&1 || warn "restorecon failed on $WEB_ROOT"
+        fi
+        if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce 2>/dev/null)" = "Enforcing" ]; then
+            ok "SELinux: $WEB_ROOT labelled httpd_sys_content_t"
+        fi
+    fi
+fi
 # The env file holds upstream credentials: root-owned, group-readable by the
 # service account, never world-readable.
 run chown root:"$SVC_GROUP" "$CONF_DIR"

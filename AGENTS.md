@@ -154,8 +154,19 @@ Three deployment-only bugs found this way — all invisible on Windows:
 - **Installing Pillar on the hub was wrong in the first place** — the hub is the data server. Vendored code
   removed the dependency; the installer now warns that `--pillar-src` is ignored.
 
-Manual commands should run as the unit does (`cd /var/lib/pillar-hub` first). Run from `/` and the vendored
-settings' `.env` autoload can fail with a permission error against a directory the service user cannot read.
+Manual commands should run as the unit does (`cd /var/lib/pillar-hub` first). The settings autoload `.env`
+from the CWD, so running from `/` as the service user fails with a permission error.
+
+**On SELinux-enforcing hosts the web root needs a label, or nginx answers 404 even with correct Unix
+permissions.** Files created under `/var/www` get `var_t`, and the nginx worker is denied:
+
+```sh
+semanage fcontext -a -t httpd_sys_content_t "/var/www/pillar-hub(/.*)?"
+restorecon -R -v /var/www/pillar-hub
+```
+
+The publisher sets `0644`/`0755` on published files explicitly. Do not "fix" a 404 by loosening the state
+directory instead: the state dir is private and the web root is public, and they have different needs.
 
 ### The QA gate is the last line before signing — and it works
 

@@ -29,6 +29,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
+from typing import Final
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
@@ -436,13 +437,29 @@ def _parse_version_dir(name: str) -> int | None:
     return version if version >= 1 else None
 
 
+#: Mode for published static files.
+#:
+#: ``shutil.copyfile`` copies content but NOT the mode, so a published part
+#: inherits whatever the build directory had -- and the builder writes under a
+#: service-user state dir, which can be ``0600``. nginx runs as an unprivileged
+#: user and then answers 404 for every part. Found on the first real server: the
+#: hub published successfully and served nothing.
+PUBLISHED_FILE_MODE: Final = 0o644
+PUBLISHED_DIR_MODE: Final = 0o755
+
+
 def _copy_tree(source: Path, destination: Path) -> None:
     """Copy a snapshot directory, preserving no metadata and never following links.
 
     The builder writes plain files; symlinks are refused rather than copied, so a
     tampered build directory cannot smuggle a link into the web root.
+
+    Modes are set explicitly rather than copied: the web root is world-readable
+    static content served by an unprivileged nginx worker, and inheriting the
+    build directory's restrictive mode makes every part a 404.
     """
     destination.mkdir(parents=True)
+    destination.chmod(PUBLISHED_DIR_MODE)
     for entry in sorted(source.iterdir()):
         if entry.is_symlink():
             raise PublishError(f"refusing to publish symlink {entry.name}")
@@ -450,7 +467,9 @@ def _copy_tree(source: Path, destination: Path) -> None:
             raise PublishError(
                 f"refusing to publish {entry.name}: snapshot dirs must contain only files"
             )
-        shutil.copyfile(entry, destination / entry.name)
+        target = destination / entry.name
+        shutil.copyfile(entry, target)
+        target.chmod(PUBLISHED_FILE_MODE)
 
 
 def _tree_digest(root: Path) -> dict[str, str]:
