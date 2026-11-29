@@ -103,7 +103,14 @@ def _run_collect_rules(settings: HubSettings) -> None:
 
     settings.ensure_dirs()
     try:
-        report = collect_rules(rules_dir=settings.resolved_rules_dir)
+        report = collect_rules(
+            rules_dir=settings.resolved_rules_dir,
+            # Without a cache dir every run re-downloads ~8 MB from four hosts.
+            # The pin is part of the cache key and the archive digest is verified
+            # on each hit (``fetch._cache_is_intact``), so a cached archive is a
+            # verified one, not a trusted one.
+            cache_dir=settings.state_dir / "rules-cache",
+        )
     except CollectError as exc:
         # A collect failure must be loud: an empty tree would silently make the
         # next build ship a snapshot with no external rules at all.

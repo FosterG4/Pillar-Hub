@@ -369,6 +369,50 @@ pillar-hub rollback --channel stable --version 122
 One command, no rebuild, no re-sign. The snapshot directory is immutable and still on
 disk until `prune` removes it.
 
+### Rolling this out to existing clients
+
+The rule pack changed shape: it is no longer a flat tar of `.yar` files but a tree with
+`INDEX.json`, `NOTICE.txt` and one directory per source. **Clients must be upgraded before
+the hub publishes a structured snapshot**, or they will install the rules but lose the
+metadata.
+
+What actually happens to an un-upgraded client, measured rather than assumed (old
+`main` extractor run against a real structured v6 pack, 119 rules):
+
+```
+old extractor reported written=119
+rule files: 119
+INDEX.json landed: False
+NOTICE.txt landed: False
+top-level .yar that YaraEngine would compile: 119
+```
+
+So the pre-upgrade client is **not broken** — it keeps detecting, because the old
+extractor flattens the tree and its non-recursive glob still finds all 119 files. What it
+loses is the tier, licence and attribution in `INDEX.json`. The consequence is that every
+rule is then treated as **unknown provenance** (`extended`, report-only), so nothing
+auto-quarantines until the client is upgraded. That is the safe direction, but it is a
+silent loss of the metadata this release exists to ship.
+
+Order of operations:
+
+1. Ship the **client** release and roll it out. An upgraded client handles both shapes:
+   with `INDEX.json` it loads per-source namespaces; without one it falls back to the
+   old flat behaviour with no error.
+2. Confirm the fleet is upgraded (`pillar intel status` shows a `rule_pack` block with
+   `installed: true`).
+3. Only then build and publish the first **structured** snapshot from the hub.
+
+Reverse order is recoverable — `pillar-hub rollback --version <previous>` restores a flat
+snapshot — but it means a window where clients install rules without their metadata.
+
+**Check which clients pulled a structured snapshot before promoting it** beyond a test
+host:
+
+```sh
+grep "yara-rules.tar.zst" /var/log/nginx/pillar-hub.access.log* | awk '{print $1}' | sort -u
+```
+
 ### Status
 
 ```sh

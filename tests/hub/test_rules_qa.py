@@ -31,6 +31,7 @@ from pillar_hub._vendor.intel.cache import Indicator, IntelCache
 from pillar_hub.builder import YARA_INDEX_NAME, YARA_NOTICE_NAME, YARA_PREFIX, Builder
 from pillar_hub.qa import (
     CHECK_YARA,
+    RULE_DROP_REASON_KEY,
     QaGate,
     extract_yara_pack,
     extract_yara_pack_members,
@@ -567,6 +568,58 @@ class TestExplainedRuleDrop:
             qa_accept_rule_drop_reason="curated PHP/WordPress rules replace the YARAify pack",
         )
         previous = self._previous(tmp_path, 20)
+        report = QaGate(settings, previous=previous).check(_build(settings, version=2))
+        assert report.ok is True, report.failures
+        assert "accepted drop" in report.checks["size_delta"]
+
+    def test_the_exemption_is_spent_once_it_has_been_recorded(self, tmp_path: Path):
+        """A reason must not become a standing waiver.
+
+        The reason is written into the signed ``qa`` block of the snapshot it
+        authorised. Once that snapshot exists, the drop has happened and the same
+        reason no longer explains a *new* drop — otherwise an operator who set it
+        once would silently forgive every later shrink, including one caused by a
+        truncated download. A second intended drop needs a second reason.
+        """
+        tree = _tree(tmp_path / "rules", {"test-source/src/only.yar": _rule("Only")})
+        reason = "curated PHP/WordPress rules replace the YARAify pack"
+        settings = _settings(tmp_path, rules_dir=tree, qa_accept_rule_drop_reason=reason)
+        previous = self._previous(tmp_path, 20)
+
+        first = QaGate(settings, previous=previous).check(_build(settings, version=2))
+        assert first.ok is True, first.failures
+
+        # Simulate the published snapshot: its qa block records the same reason.
+        spent = previous.model_copy(deep=True) if hasattr(previous, "model_copy") else previous
+        spent_manifest = spent.manifest
+        object.__setattr__(
+            spent_manifest,
+            "qa",
+            {**spent_manifest.qa, RULE_DROP_REASON_KEY: reason},
+        )
+
+        second = QaGate(settings, previous=spent).check(_build(settings, version=3))
+        assert second.ok is False, (
+            "the same reason was accepted twice; it must only explain the "
+            "transition it authorised"
+        )
+        assert any("dropped" in failure for failure in second.failures)
+
+    def test_a_new_reason_explains_a_new_drop(self, tmp_path: Path):
+        """Stating a different reason is a deliberate act, so it is accepted."""
+        tree = _tree(tmp_path / "rules", {"test-source/src/only.yar": _rule("Only")})
+        old_reason = "curated PHP/WordPress rules replace the YARAify pack"
+        new_reason = "dropped two sources that were archived upstream"
+        previous = self._previous(tmp_path, 20)
+        object.__setattr__(
+            previous.manifest,
+            "qa",
+            {**previous.manifest.qa, RULE_DROP_REASON_KEY: old_reason},
+        )
+
+        settings = _settings(
+            tmp_path, rules_dir=tree, qa_accept_rule_drop_reason=new_reason
+        )
         report = QaGate(settings, previous=previous).check(_build(settings, version=2))
         assert report.ok is True, report.failures
         assert "accepted drop" in report.checks["size_delta"]

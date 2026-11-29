@@ -162,18 +162,145 @@ LICENSE_META_FIELDS: Final = ("license", "license_url", "licence")
 #: Values that assert nothing about the licence.
 LICENSE_NULL_VALUES: Final = frozenset({"", "n/a", "na", "none", "unknown", "-", "null"})
 
+#: Licence identifiers we will actually redistribute. The spec says a rule whose
+#: licence metadata is missing **or unclear** must be excluded, and "there is
+#: some text in a `license` field" is not the same as "this may be
+#: redistributed": YARA Forge packs routinely put a *source URL* there (e.g.
+#: ``https://github.com/ditekshen/detection/blob/<sha>/LICENSE``), which names
+#: where the rule came from, not what it may be used for. Measured on the
+#: 20261122 core pack: 103 of 103 rules carried a URL, and essentially none
+#: carried an actual licence identifier.
+#:
+#: Matching is done on a normalised form (lowercased, non-alphanumerics folded to
+#: ``-``), so ``Apache-2.0``, ``apache 2.0`` and ``Apache License 2.0`` all hit.
+#: Anything not on this list is treated as "not clearly permitted" and dropped;
+#: adding a licence is then a deliberate one-line change here, which is exactly
+#: the review point this list exists to satisfy.
+LICENSE_ALLOWLIST: Final = frozenset(
+    {
+        # Permissive / attribution. Keys are the output of :func:`normalise_license`
+        # (``2.0`` folds to ``2``), so a new licence is added in that spelling.
+        "apache-2",
+        "apache-1-1",
+        "mit",
+        "mit-0",
+        "bsd-2-clause",
+        "bsd-3-clause",
+        "bsd",
+        "isc",
+        "unlicense",
+        "cc0-1",
+        "wtfpl",
+        "zlib",
+        # The detection-rule licences these sources actually use.
+        "drl-1-1",
+        "drl-1",
+        "drl",
+        "drl-1-1-or-later",
+        # Copyleft: redistributable, but the bundle NOTICE records it and the
+        # human licensing review must still sign it off.
+        "gpl-2",
+        "gpl-2-or-later",
+        "gpl-3",
+        "gpl-3-or-later",
+        "lgpl-2-1",
+        "lgpl-2-1-or-later",
+        "lgpl-3",
+        "lgpl-3-or-later",
+        "agpl-3",
+        "cc-by-4",
+    }
+)
+
+#: A licence value that names a *place* rather than a licence.
+_URL_LIKE: Final = re.compile(r"^(?:[a-z][a-z0-9+.-]*://|www\.)", re.IGNORECASE)
+
+
+def normalise_license(value: str) -> str:
+    """Fold a licence string to the form :data:`LICENSE_ALLOWLIST` is keyed by.
+
+    Lowercases and collapses any run of non-alphanumeric characters to a single
+    ``-``, so ``Apache License 2.0``, ``apache_2.0`` and ``APACHE-2.0`` agree.
+    Spelling noise is stripped first because the same licence is written many
+    ways in the wild: ``License``/``Licence`` disappears, and ``v2``/``v3``/``2``
+    become a plain version suffix so ``GPLv2``, ``GPL v2``, ``GPL-2.0`` and
+    ``GPL-2.0-or-later`` normalise into the allowlist's spelling.
+    """
+    text = value.strip().lower()
+    # "or later"/"+" are meaningful: keep them, standardised.
+    text = text.replace("+", " or later ")
+    # Drop the word "license"/"licence": it is never part of an identifier we key on.
+    text = re.sub(r"\b(?:license|licence)\b", " ", text)
+    # "gplv2" / "gpl v2" / "gpl-v3" -> "gpl 2" / "gpl 3" so the version becomes a
+    # separate token and the `-2` / `-3` suffix lines up. The `v` may be glued to
+    # the family name (``GPLv2``) or separated (``GPL v3``).
+    text = re.sub(r"(?<=[a-z])[-\s]?v(?=\d)", " ", text)
+    text = re.sub(r"\bversion\b", " ", text)
+    # "2.0" and "2" are the same version for our purposes.
+    text = re.sub(r"(\d)\.0\b", r"\1", text)
+    return re.sub(r"[^a-z0-9]+", "-", text).strip("-")
+
+
+def license_is_redistributable(value: str | None) -> bool:
+    """Whether *value* names a licence on the allowlist.
+
+    ``None`` (nothing declared) is never redistributable. A source URL is not a
+    licence and is refused even though it is not empty — that distinction is the
+    whole point of this function.
+    """
+    if value is None:
+        return False
+    text = value.strip()
+    if not text or text.lower() in LICENSE_NULL_VALUES:
+        return False
+    if _URL_LIKE.match(text):
+        return False
+    normalised = normalise_license(text)
+    if normalised in LICENSE_ALLOWLIST:
+        return True
+    # A composite like "GPL-3.0-or-later OR MIT" passes if any alternative does.
+    parts = re.split(r"(?:\s+or\s+|\s*/\s*|\s*\|\s*)", text, flags=re.IGNORECASE)
+    if len(parts) > 1:
+        return any(
+            normalise_license(part) in LICENSE_ALLOWLIST for part in parts if part.strip()
+        )
+    return False
+
+
+
+#: Characters after which a ``/`` starts a regex literal rather than division.
+#: In YARA a regex always begins an expression, so the preceding significant
+#: character is one of these (or the text starts with ``/``).
+_REGEX_OPENERS: Final = frozenset("=(,[{!&|~<>:+-*/%?;")
+
 
 def _rule_block_end(text: str, start: int) -> int:
     """Return the index just past the ``rule`` block beginning at ``start``.
 
-    Brace counting has to ignore braces that appear **inside strings and
-    comments**, or the count never returns to zero: a rule whose ``strings``
-    section holds ``$a = "{"`` would otherwise consume the rest of the pack. That
-    is not hypothetical — it silently reduced 5,078 YARA Forge rules to 176 during
-    this phase's first live collect.
+    Brace counting has to ignore braces that appear **inside strings, regex
+    literals and comments**, or the count never returns to zero: a rule whose
+    ``strings`` section holds ``$a = "{"`` would otherwise consume the rest of
+    the pack. That is not hypothetical — it silently reduced 5,078 YARA Forge
+    rules to 176 during this phase's first live collect.
 
-    YARA has three lexical contexts to track here: double-quoted strings (with
-    backslash escapes), ``//`` line comments and ``/* */`` block comments.
+    YARA has four lexical contexts to track here:
+
+    * double-quoted text strings (with backslash escapes);
+    * **``/.../`` regex literals** (also escape-aware). This one was missing and
+      it silently swallowed rules: a regex containing a `"` — e.g.
+      ``/href="[^"]+"/``, which is routine in webshell rules — flipped the
+      scanner into a string state, so the real strings section never closed the
+      block, and the following rule(s) were lost with no error. Verified by
+      reproducing it: a valid 3-rule pack split into 2.
+    * ``//`` line comments and ``/* */`` block comments.
+
+    A `/` only *opens* a regex where YARA's grammar allows an expression to
+    begin — after ``=``, ``(``, ``,``, ``[``, ``{`` or a blank/dot — not in the
+    middle of a token like ``a/b``. Tracking that precisely is unnecessary here
+    because the only failure mode that matters is a *mis-detected* regex, and
+    the state that follows a `/` is entered only on a character that cannot
+    continue an identifier. ``\\.`` escapes are honoured so ``/\\./`` cannot end
+    the literal early.
 
     Args:
         text: The whole rule source.
@@ -187,6 +314,8 @@ def _rule_block_end(text: str, start: int) -> int:
     index = start
     length = len(text)
     in_string = False
+    in_regex = False
+    in_char_class = False
     in_line_comment = False
     in_block_comment = False
     escaped = False
@@ -217,8 +346,21 @@ def _rule_block_end(text: str, start: int) -> int:
                 in_string = False
             index += 1
             continue
+        if in_regex:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == "[":
+                in_char_class = True
+            elif char == "]" and in_char_class:
+                in_char_class = False
+            elif char == "/" and not in_char_class:
+                in_regex = False
+            index += 1
+            continue
 
-        # Not in a string or comment: these open a context.
+        # Not in a string, regex or comment: these open a context.
         if char == '"':
             in_string = True
             index += 1
@@ -231,6 +373,13 @@ def _rule_block_end(text: str, start: int) -> int:
             in_block_comment = True
             index += 2
             continue
+        if char == "/":
+            # Only inside a rule body, and only where an expression can start.
+            if opened and _regex_begins_at(text, index):
+                in_regex = True
+                in_char_class = False
+                index += 1
+                continue
         if char == "{":
             depth += 1
             opened = True
@@ -241,6 +390,25 @@ def _rule_block_end(text: str, start: int) -> int:
         index += 1
 
     return length
+
+
+def _regex_begins_at(text: str, index: int) -> bool:
+    """Whether a ``/`` at *index* opens a YARA regex literal.
+
+    Walks back over whitespace to the previous significant character: a regex
+    follows an operator, a bracket, a comma or a semicolon. If there is no
+    previous character (the text starts with ``/``), it opens one.
+
+    This keeps ``a/b`` and ``\\/`` from being mistaken for a regex opener, while
+    accepting every real YARA spelling (``= /x/``, ``( /x/``, ``, /x/``).
+    """
+    back = index - 1
+    while back >= 0 and text[back] in " \t\r\n":
+        back -= 1
+    if back < 0:
+        return True
+    return text[back] in _REGEX_OPENERS
+
 
 
 def rule_license(rule_text: str) -> str | None:
@@ -348,11 +516,30 @@ def split_combined_rule_file(
         start = offsets[index]
         end = _rule_block_end(text, start + line.index("rule"))
         rule_text = text[start:end]
+
+        # ``private`` and ``global`` only mean something inside the compilation
+        # unit they were written in. Split into its own file, a ``private`` rule
+        # becomes a normal rule (so it starts *reporting* matches nobody asked
+        # for), and a ``global`` rule stops gating the rules beside it while it
+        # now gates every rule in the whole pack. Neither transformation is safe,
+        # so they are dropped and reported rather than shipped with changed
+        # semantics. Cross-rule references have the same problem: a rule that
+        # calls a sibling by name cannot compile alone, and is caught by the
+        # compile check with the compiler's own "undefined identifier".
+        declaration = line[: line.index("rule")].strip()
+        if re.search(r"(?i)\b(?:private|global)\b", declaration):
+            dropped.append(
+                (
+                    name,
+                    "rule is declared private/global, which cannot preserve its meaning "
+                    "when split into its own file; excluded",
+                )
+            )
+            index = _advance_to(lines, offsets, index, end)
+            continue
+
         # Advance to the line that starts at or after ``end``.
-        cursor = index + 1
-        while cursor < len(lines) and offsets[cursor] < end:
-            cursor += 1
-        index = cursor
+        index = _advance_to(lines, offsets, index, end)
 
         if "{" not in rule_text:  # pragma: no cover - malformed pack
             dropped.append((name, "rule block has no body"))
@@ -360,12 +547,39 @@ def split_combined_rule_file(
         if pattern is not None and not pattern.search(rule_text):
             dropped.append((name, "matched the source filter neither by name nor content"))
             continue
-        if rule_license(rule_text) is None:
+        declared_license = rule_license(rule_text)
+        if declared_license is None:
             dropped.append((name, "rule declares no clear licence in its meta; excluded per spec"))
+            continue
+        # "A licence is named" is not "this may be redistributed". YARA Forge put a
+        # source URL in the field for all 103 rules of the 20261122 core pack, so
+        # requiring only non-empty text would ship rules whose licence nobody
+        # actually established.
+        if not license_is_redistributable(declared_license):
+            dropped.append(
+                (
+                    name,
+                    f"licence {declared_license!r} is not on the redistributable allowlist "
+                    "(a source URL or unlisted licence is not a grant); excluded per spec",
+                )
+            )
             continue
         kept.append((name, "".join(imports) + "".join(includes) + rule_text))
 
     return kept, dropped
+
+
+def _advance_to(lines: list[str], offsets: list[int], index: int, end: int) -> int:
+    """Return the first line index whose offset is at or past *end*.
+
+    The splitter walks lines but consumes rules by character offset (a block may
+    span braces inside strings), so after finding a block's end the line cursor
+    must be moved past it explicitly.
+    """
+    cursor = index + 1
+    while cursor < len(lines) and offsets[cursor] < end:
+        cursor += 1
+    return cursor
 
 
 def select(files: list[str], include: tuple[str, ...], exclude: tuple[str, ...]) -> Selection:

@@ -39,6 +39,7 @@ from pillar_hub.builder import (
     denied_reason,
     read_tar_members,
 )
+from pillar_hub.qa import RULE_DROP_REASON_KEY
 from pillar_hub.settings import HubSettings
 from tests.hub.conftest import SAMPLE_PACK, sha256_hex, write_rule_pack
 
@@ -352,9 +353,8 @@ class TestManifestQaBlock:
             qa_accept_rule_drop_reason="replaced the upstream pack with curated PHP rules",
         )
         result = _build(settings)
-        assert (
-            result.manifest.qa["accepted_rule_drop_reason"]
-            == "replaced the upstream pack with curated PHP rules"
+        assert result.manifest.qa[RULE_DROP_REASON_KEY] == (
+            "replaced the upstream pack with curated PHP rules"
         )
 
     def test_no_reason_means_no_key_in_the_block(self, tmp_path: Path):

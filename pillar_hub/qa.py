@@ -99,6 +99,12 @@ CHECK_CORPUS: Final = "benign_corpus"
 CHECK_DELTA: Final = "size_delta"
 CHECK_VERSION: Final = "version"
 
+#: Key the builder writes into the manifest's signed ``qa`` block when an accepted
+#: rule drop was explained. QA reads it back so the exemption applies to the
+#: transition it authorised, not to every later build (see
+#: :meth:`QaGate._drop_reason_applies`).
+RULE_DROP_REASON_KEY: Final = "rule_drop_reason"
+
 #: Cap on corpus file size the gate will read: the corpus is small by design,
 #: and QA must not follow an operator's accidental 2 GiB file.
 MAX_CORPUS_FILE_BYTES: Final = 8 * 1024 * 1024
@@ -1103,9 +1109,11 @@ class QaGate:
                 if not isinstance(digest, str) or len(digest) != 64:
                     problems.append(f"index entry {path!r} has no 64-hex sha256")
                     continue
-                actual = bundle.sha256_file_bytes(contents[member]) if hasattr(
-                    bundle, "sha256_file_bytes"
-                ) else hashlib.sha256(contents[member]).hexdigest()
+                # ``hashlib`` directly, not ``bundle.sha256_file_bytes`` behind a
+                # ``hasattr`` guard: that helper belongs to the frozen bundle API
+                # and may not exist, and a feature-detected fallback here would
+                # silently change which digest the gate compares.
+                actual = hashlib.sha256(contents[member]).hexdigest()
                 if actual != digest:
                     problems.append(
                         f"index sha256 for {path!r} is {digest}, the shipped file is "
@@ -1288,6 +1296,37 @@ class QaGate:
                 return manifest
         return None
 
+    def _drop_reason_applies(self, previous: Manifest) -> bool:
+        """Whether an accepted rule drop is still the *intended*, new one.
+
+        A permanently-engaged exemption is a hole: once
+        ``PILLAR_HUB_QA_ACCEPT_RULE_DROP_REASON`` is set in the env, **every**
+        later rule drop — including an accidental one from a truncated download —
+        would be forgiven, and the operator who set it once would never be asked
+        again. The flag is meant to explain one deliberate replacement, not to
+        become a standing waiver.
+
+        It is therefore bound to the transition it explains. The builder records
+        the reason inside the manifest's signed ``qa`` block; if the snapshot
+        being superseded already carries the same reason, then the drop it
+        authorised has already happened, and it no longer explains a *new* drop.
+        An operator who genuinely needs another one states a new reason, which is
+        a deliberate act rather than an inherited default.
+
+        Args:
+            previous: The manifest of the snapshot the candidate supersedes.
+
+        Returns:
+            ``True`` when the reason in settings has not yet been acted on.
+        """
+        current = self._settings.qa_accept_rule_drop_reason.strip()
+        if not current:
+            return False
+        recorded = previous.qa.get(RULE_DROP_REASON_KEY) if previous.qa else None
+        if isinstance(recorded, str) and recorded.strip() == current:
+            return False
+        return True
+
     def _check_delta(
         self,
         result: BuildResult,
@@ -1339,7 +1378,7 @@ class QaGate:
                         (info.size, old.size),
                     )
                 )
-                if key == "yara-rules" and reason and breaches:
+                if key == "yara-rules" and reason and breaches and self._drop_reason_applies(previous):
                     accepted.append(f"{key}: {reason}")
                     continue
                 for field_name, new_value, old_value in (

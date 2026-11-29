@@ -57,6 +57,7 @@ from pillar_hub._vendor.waf.supervised import (
 from pillar_hub.collect.rules.compile_check import MemberEngine
 from pillar_hub.collect.rules.normalize import validate_relative_path
 from pillar_hub.qa import (
+    RULE_DROP_REASON_KEY,
     BenignScan,
     measure_benign_corpus_members,
     resolve_benign_corpus,
@@ -1258,10 +1259,13 @@ class Builder:
         }
         # The explained-drop reason is part of the signed bytes, so a client (or an
         # auditor) can see why the rule count fell instead of having to trust a log
-        # line (H0 §2b D6).
+        # line (H0 §2b D6). QA reads it back from the *previous* manifest to decide
+        # whether the exemption still applies: once a snapshot carries the reason,
+        # the drop it authorised has happened and the same reason no longer
+        # explains a new one (``qa.RULE_DROP_REASON_KEY``).
         reason = self._settings.qa_accept_rule_drop_reason.strip()
         if reason:
-            block["accepted_rule_drop_reason"] = reason
+            block[RULE_DROP_REASON_KEY] = reason
         return block
 
 

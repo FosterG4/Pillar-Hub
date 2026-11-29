@@ -30,7 +30,9 @@ from pathlib import Path
 
 import httpx
 import pytest
+import yara
 
+from pillar_hub.collect.rules import fetch as fetch_module
 from pillar_hub.collect.rules import index as index_module
 from pillar_hub.collect.rules import normalize
 from pillar_hub.collect.rules.collector import CollectError, collect_rules, load_index
@@ -364,6 +366,61 @@ class TestFetchAccepts:
         assert calls == [], "the cache was not used; a repeat collect hit the network"
         assert [item.path for item in first.files] == [item.path for item in second.files]
 
+    def test_a_tampered_cache_entry_is_not_trusted(self, tmp_path: Path):
+        """A cached archive is verified against its recorded digest, not assumed.
+
+        Without this the cache would be blind trust: the pin is in the file name,
+        but nothing checked that the bytes on disk were still the ones we stored.
+        A corrupted entry must produce a fresh download, not silently ship
+        different rule content.
+        """
+        payload = _tar_gz({"a.yar": _rule("C")})
+        source = _git_source()
+        fetch_source(source, http=_client(payload), cache_dir=tmp_path)
+
+        cached = fetch_module._cache_path(tmp_path, source)
+        assert cached.is_file()
+        assert fetch_module._cache_digest_path(cached).is_file()
+        # Corrupt it in a way that still looks like a plausible archive prefix.
+        corrupted = bytearray(cached.read_bytes())
+        corrupted[40] ^= 0xFF
+        cached.write_bytes(bytes(corrupted))
+
+        calls: list[str] = []
+
+        def counting(request: httpx.Request) -> httpx.Response:
+            calls.append(str(request.url))
+            return httpx.Response(200, content=payload)
+
+        refetched = fetch_source(
+            source, http=httpx.Client(transport=httpx.MockTransport(counting)), cache_dir=tmp_path
+        )
+        assert calls, "a tampered cache entry was trusted instead of re-downloaded"
+        assert [item.path for item in refetched.files] == ["a.yar"]
+        # The cache is repaired, so the next run trusts it again.
+        assert fetch_module._cache_is_intact(cached)
+
+    def test_a_cache_entry_without_a_digest_is_a_miss(self, tmp_path: Path):
+        """An entry cached before digests existed has not been verified.
+
+        One extra download is cheaper than trusting unverifiable bytes forever.
+        """
+        payload = _tar_gz({"a.yar": _rule("C")})
+        source = _git_source()
+        fetch_source(source, http=_client(payload), cache_dir=tmp_path)
+        fetch_module._cache_digest_path(fetch_module._cache_path(tmp_path, source)).unlink()
+
+        calls: list[str] = []
+
+        def counting(request: httpx.Request) -> httpx.Response:
+            calls.append(str(request.url))
+            return httpx.Response(200, content=payload)
+
+        fetch_source(
+            source, http=httpx.Client(transport=httpx.MockTransport(counting)), cache_dir=tmp_path
+        )
+        assert calls, "a digest-less cache entry was trusted"
+
 
 # ---------------------------------------------------------------------------
 # per-rule splitting of a release asset
@@ -433,6 +490,62 @@ class TestReleaseAssetSplitting:
         assert kept == []
         assert dropped and dropped[0][0] == "Windows_Only"
 
+    def test_a_quote_inside_a_regex_does_not_swallow_the_pack(self):
+        """A regex literal is its own lexical context, like a string.
+
+        This is a real regression found in review. ``_rule_block_end`` tracked
+        strings and comments but not ``/.../``, so a regex holding a `"` —
+        ``/href="[^"]+"/``, routine in webshell rules — put the scanner into a
+        string state that never closed. The rule's own ``strings`` section then
+        never balanced, and every following rule was lost with no error.
+        Reproduced on a valid 3-rule pack: only 2 came back.
+        """
+        pack = (
+            'rule First { meta: license = "MIT" '
+            'strings: $a = /href="[^"]+"/ condition: $a }\n'
+            'rule Second { meta: license = "MIT" '
+            'strings: $b = /["\']/ condition: $b }\n'
+            'rule Third { meta: license = "MIT" '
+            'strings: $c = "three" condition: $c }\n'
+        )
+        kept, _dropped = normalize.split_combined_rule_file(pack, filter_pattern="")
+        assert [name for name, _text in kept] == ["First", "Second", "Third"]
+
+    def test_a_regex_char_class_a_slash_does_not_end_the_literal(self):
+        """``[/]`` is a character class, not the end of the regex.
+
+        An escaped slash (``\\/``) and a class containing one both keep the
+        literal open; treating either as the terminator would desynchronise the
+        rest of the file exactly like the quote case.
+        """
+        pack = (
+            'rule With_Slash { meta: license = "MIT" '
+            r'strings: $a = /a[/]b/ $b = /x\/y/ condition: any of them }' + "\n"
+            'rule After { meta: license = "MIT" condition: true }\n'
+        )
+        kept, _dropped = normalize.split_combined_rule_file(pack, filter_pattern="")
+        assert [name for name, _text in kept] == ["With_Slash", "After"]
+
+    def test_private_and_global_rules_are_dropped_with_a_reason(self):
+        """Their meaning depends on the compilation unit they were written in.
+
+        Split into its own file, a ``private`` rule becomes an ordinary rule —
+        so it starts reporting matches nobody asked for — and a ``global`` rule
+        stops gating its siblings while it now gates the whole pack. Shipping
+        either would change what the client detects, so both are excluded and the
+        reason is recorded rather than the rules being silently shipped.
+        """
+        pack = (
+            'rule Plain { meta: license = "MIT" condition: true }\n'
+            'private rule Hidden { meta: license = "MIT" condition: true }\n'
+            'global rule Gate { meta: license = "MIT" condition: true }\n'
+        )
+        kept, dropped = normalize.split_combined_rule_file(pack, filter_pattern="")
+        assert [name for name, _text in kept] == ["Plain"]
+        reasons = dict(dropped)
+        assert "private/global" in reasons["Hidden"]
+        assert "private/global" in reasons["Gate"]
+
     def test_imports_are_carried_into_every_split_rule(self):
         pack = (
             'import "pe"\n\n'
@@ -441,6 +554,40 @@ class TestReleaseAssetSplitting:
         kept, _dropped = normalize.split_combined_rule_file(pack, filter_pattern="")
         text = dict(kept)["Uses_Pe"]
         assert text.startswith('import "pe"')
+
+    @pytest.mark.parametrize(
+        "regex_line",
+        [
+            r'$a = /href="[^"]+"/',           # a quote inside the regex
+            r'$a = /["\']/',                  # nothing but quotes
+            r'$a = /<a\s+href="[^"]*wp">/',   # a realistic webshell signature
+            r'$a = /x\/y/',                   # an escaped slash
+            r'$a = /[{}]/',                   # braces inside a class
+            r'$a = /\(eval\)/',               # escaped parens
+        ],
+    )
+    def test_the_splitter_recovers_every_rule_of_a_valid_pack(self, regex_line: str) -> None:
+        """Cross-check: the split must return as many rules as the source declares.
+
+        This is the mechanical check the review asked for. It builds a YARA-valid
+        pack, asserts YARA itself accepts it (so a failure cannot be blamed on the
+        fixture), then requires the splitter to hand back all three rules. A
+        desynchronised scanner shows up here as a missing rule rather than as a
+        silent gap in the shipped bundle.
+        """
+        pack = (
+            'rule First {\n    meta:\n        license = "MIT"\n'
+            '    strings:\n        $z = "one"\n    condition:\n        $z\n}\n'
+            "rule Second {\n    meta:\n        license = \"MIT\"\n"
+            f"    strings:\n        {regex_line}\n    condition:\n        $a\n}}\n"
+            'rule Third {\n    meta:\n        license = "MIT"\n'
+            '    strings:\n        $y = "three"\n    condition:\n        $y\n}\n'
+        )
+        # The pack must be valid YARA, or the fixture is at fault rather than the splitter.
+        yara.compile(source=pack)
+
+        kept, _dropped = normalize.split_combined_rule_file(pack, filter_pattern="")
+        assert [name for name, _text in kept] == ["First", "Second", "Third"]
 
     def test_a_top_level_include_travels_with_every_rule(self, tmp_path: Path):
         """The split must not silently drop a dependency.

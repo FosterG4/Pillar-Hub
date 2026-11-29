@@ -89,6 +89,24 @@ rewrite.
 
 ## 6. Known gaps
 
+- **The benign corpus is 42 synthetic files, and that limits what the gate proves.**
+  It is the basis of the false-positive gate and of every denylist entry, so
+  "0 malicious verdicts" means "these rules do not match *this* corpus", not
+  "these rules are safe on a real WordPress site". Two consequences follow, and
+  both are visible in the current bundle:
+
+  * **no source can honestly be tier `core` yet** — `core` requires a zero-hit
+    proof, and a 42-file hand-written corpus cannot supply one for rules written
+    against the open web. Everything shipped is `extended`, which the client
+    reports rather than acts on. That is the safe default, not an oversight.
+  * the denylist entries are real, but the *absence* of an entry is weak evidence.
+    `common_unix_commands` matched 34 of 42 files and was obviously unshippable;
+    a rule that matches one real plugin's markup might slip through.
+
+  The fix is a corpus built from actual WordPress core releases
+  (Recent versions from wordpress.org), popular plugins and themes, fetched by
+  hash and stored outside the repo. Until then the gate is a floor, not a
+  guarantee, and `core` stays unclaimed.
 - **Hash allowlist (T8) is not implemented yet.** The builder applies no
   safe-hash list, and the client has no hash allowlist. Until it exists, a
   poisoned hash entry is a mass-quarantine risk mitigated only by the fact that

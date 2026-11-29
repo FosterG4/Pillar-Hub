@@ -83,7 +83,17 @@ include = ["**/*.yar", "**/*.yara"]
 license = "GPL-3.0"
 attribution = "Pressidium"
 default_tier = "extended"
-note = "GitHub reports GPL-3.0 (the spec guessed GPL-2.0-or-later). Copyleft — human must confirm redistribution."
+# UPSTREAM CONTRADICTS ITSELF — a human must resolve this before the bundle is
+# distributed outside the owner's own infrastructure:
+#   README.md line 32: "licensed under GNU GPL v2.0 or later"
+#   LICENSE      line  2: "GNU GENERAL PUBLIC LICENSE / Version 3, 29 June 2007"
+# The SPDX id GitHub derives from the LICENSE file is GPL-3.0, and that is what is
+# recorded here and in NOTICE.txt because the LICENSE text is the more specific
+# grant. If the maintainer meant "v2 or later", the effective terms are GPL-2.0+,
+# which is *more* permissive for a redistributor than the v3-only text — but
+# picking either silently would be guessing about a licence, which this phase
+# must not do. Ask upstream, then change this line and NOTICE.txt together.
+note = "README says GPL v2.0-or-later, LICENSE file is GPL v3. Recorded as GPL-3.0 (the LICENSE text). Copyleft; contradiction unresolved and awaiting human review."
 
 # ---------------------------------------------------------------------------
 # 4. yara-forge core — per-rule licence, so per-rule selection

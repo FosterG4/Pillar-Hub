@@ -1,9 +1,25 @@
 """Download pinned sources and expose their eligible files as bytes.
 
-Every download is verified against the pin in ``sources.toml`` before a single
-byte is used: a git source is fetched by commit sha and the *resolved* sha is
-compared, and a release asset is hashed before it is opened. A mismatch aborts
-that source; it can never produce content that ships.
+A **release asset** is verified twice: its sha256 is compared against the pin in
+``sources.toml`` before the archive is opened, and again on every cache hit. A
+mismatch aborts that source; it can never produce content that ships.
+
+A **git source** is pinned by asking for an exact commit sha, so the *transport*
+is immutable (GitHub serves ``codeload/.../tar.gz/<sha>``). That is not a
+content check we can perform ourselves — ``sources.toml`` records the commit,
+not an archive digest, and the archive bytes are not reproducible across
+GitHub re-packs — so this module verifies the two things it *can*:
+
+* every member path is validated (no absolute paths, ``..``, symlinks or other
+  non-regular members), so a hostile archive cannot write outside the temp tree;
+* the cache key includes the pin, and the cached payload's sha256 is recorded
+  beside it, so a tampered cache entry is detected on the next run.
+
+What this module deliberately does **not** claim: that a git-sourced file is
+byte-identical to what the upstream commit said. For *rules* that guarantee is
+restored downstream — the collector writes each file's sha256 into
+``INDEX.json`` and the QA gate re-verifies every one against the shipped
+archive, so a swapped file fails the gate rather than reaching a client.
 
 Security rules this module is responsible for (``docs/CONTRACT.md`` §11, H0 §2b
 D2):
@@ -11,7 +27,8 @@ D2):
 * no member may escape the archive root — absolute paths, ``..`` components,
   symlinks, hardlinks, devices and other non-regular members are rejected;
 * member count and total uncompressed size are capped, with the caps read from
-  module constants so they can be asserted;
+  module constants so they can be asserted; the byte cap is enforced *while*
+  downloading, not after the whole body is in memory;
 * nothing from a source is executed or imported. Members are read as bytes.
 
 Downloads are cached under ``<cache_dir>/<source_id>/`` keyed by the pin, so a
@@ -181,19 +198,66 @@ def _read_zip(payload: bytes) -> dict[str, bytes]:
 
 
 def _download(http: httpx.Client, url: str, *, what: str) -> bytes:
-    """Fetch ``url`` into memory, refusing anything over the size cap."""
+    """Fetch ``url`` into memory, refusing anything over the size cap.
+
+    The cap is enforced **while streaming**, not after the whole body has been
+    buffered: reading ``response.content`` first would mean a hostile or broken
+    upstream could hand us an unbounded payload before the check ever ran, which
+    is the opposite of what a size cap is for.
+    """
     log.info("fetching %s", what)
+    chunks: list[bytes] = []
+    total = 0
     try:
-        response = http.get(url)
-        response.raise_for_status()
+        with http.stream("GET", url) as response:
+            response.raise_for_status()
+            declared = response.headers.get("content-length")
+            if declared is not None and declared.isdigit() and int(declared) > MAX_DOWNLOAD_BYTES:
+                raise FetchError(
+                    f"{what} declares {declared} bytes, over the {MAX_DOWNLOAD_BYTES} cap"
+                )
+            for chunk in response.iter_bytes():
+                total += len(chunk)
+                if total > MAX_DOWNLOAD_BYTES:
+                    raise FetchError(
+                        f"{what} exceeded the {MAX_DOWNLOAD_BYTES}-byte cap while downloading"
+                    )
+                chunks.append(chunk)
     except httpx.HTTPError as exc:
         raise FetchError(f"cannot download {what} ({url}): {exc}") from exc
-    payload = response.content
-    if len(payload) > MAX_DOWNLOAD_BYTES:
-        raise FetchError(
-            f"{what} is {len(payload)} bytes, over the {MAX_DOWNLOAD_BYTES} cap"
+    return b"".join(chunks)
+
+
+def _cache_digest_path(cached: Path) -> Path:
+    """Sidecar recording the sha256 of a cached archive."""
+    return cached.with_suffix(cached.suffix + ".sha256")
+
+
+def _cache_is_intact(cached: Path) -> bool:
+    """Whether a cached archive still matches the digest recorded beside it.
+
+    The cache is a file on the hub's own disk, and a collect run trusts it
+    instead of re-downloading. Recomputing the digest turns "the pin is in the
+    file name" into "the bytes are the ones we stored", which is the difference
+    between a cache and blind trust. An archive cached before this sidecar
+    existed has no digest and is treated as a miss: one extra download is
+    cheaper than trusting unverified bytes forever.
+    """
+    sidecar = _cache_digest_path(cached)
+    if not sidecar.is_file():
+        return False
+    try:
+        expected = sidecar.read_text(encoding="utf-8").strip()
+        actual = hashlib.sha256(cached.read_bytes()).hexdigest()
+    except OSError as exc:  # pragma: no cover - racing delete
+        log.warning("cannot verify cached archive %s (%s)", cached, exc)
+        return False
+    if expected != actual:
+        log.warning(
+            "cached archive %s does not match its recorded digest; re-downloading", cached
         )
-    return payload
+        return False
+    return True
 
 
 def _cache_path(cache_dir: Path, source: Source) -> Path:
@@ -274,15 +338,21 @@ def fetch_source(
 
     cached = _cache_path(cache_dir, source) if cache_dir is not None else None
     payload: bytes | None = None
+    payload_downloaded = False
     if use_cache and cached is not None and cached.is_file():
-        try:
-            payload = cached.read_bytes()
-            log.info("using cached archive for %s", source.id)
-        except OSError as exc:  # pragma: no cover - racing delete
-            log.warning("cannot read cached archive for %s (%s)", source.id, exc)
+        if _cache_is_intact(cached):
+            try:
+                payload = cached.read_bytes()
+                log.info("using cached archive for %s", source.id)
+            except OSError as exc:  # pragma: no cover - racing delete
+                log.warning("cannot read cached archive for %s (%s)", source.id, exc)
+                payload = None
+        else:
+            log.info("cached archive for %s failed verification; re-downloading", source.id)
             payload = None
     if payload is None:
         payload = _download(http, url, what=what)
+        payload_downloaded = True
 
     if source.kind == KIND_RELEASE_ASSET:
         digest = hashlib.sha256(payload).hexdigest()
@@ -306,7 +376,10 @@ def fetch_source(
         dropped = list(selection.dropped)
         kept_files = [FetchedFile(path=path, data=members[path]) for path in selection.kept]
 
-    if cached is not None and not cached.is_file():
+    # Write the cache whenever the payload did not come from it. A corrupt entry
+    # is *present* but unverifiable, so guarding on ``not is_file()`` would leave
+    # it on disk and re-download on every run forever.
+    if cached is not None and payload_downloaded:
         _write_cache(cached, payload)
 
     log.info(
@@ -323,7 +396,12 @@ def fetch_source(
 
 
 def _write_cache(target: Path, payload: bytes) -> None:
-    """Write an archive to the cache atomically; a failure is only a warning."""
+    """Write an archive to the cache atomically, with its digest; failures warn.
+
+    The digest sidecar is written **after** the archive, so a crash between the
+    two leaves an unverifiable entry that :func:`_cache_is_intact` treats as a
+    miss rather than a trusted hit.
+    """
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
@@ -332,6 +410,9 @@ def _write_cache(target: Path, payload: bytes) -> None:
             handle.write(payload)
             temp_name = handle.name
         shutil.move(temp_name, target)
+        _cache_digest_path(target).write_text(
+            hashlib.sha256(payload).hexdigest(), encoding="utf-8"
+        )
     except OSError as exc:  # pragma: no cover - cache is an optimisation
         log.warning("cannot cache archive at %s (%s)", target, exc)
 
