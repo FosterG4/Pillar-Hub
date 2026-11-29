@@ -43,3 +43,6 @@ intel-data/
 # released tag on its own server, and must not silently track an unstable
 # checkout locally either.
 .pillar-pinned/
+
+# Review artefacts (generated diffs) are not source.
+*.diff
